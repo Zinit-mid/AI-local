@@ -32,16 +32,53 @@ jobs:
       - name: Build Tauri Windows app (Portable EXE + NSIS Installer)
         run: npx --yes @tauri-apps/cli@2 build
 
-      - name: Stage release files
+      - name: Stage release files and generate update-manifest.json
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.2.0" }
-          Copy-Item "src-tauri/target/release/ai-local-studio.exe" "dist-release/AI-Local-Studio-$ver-portable.exe"
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.3.0" }
+          $ver = $tag.TrimStart("v")
+          $repo = $env:GITHUB_REPOSITORY
+          $baseDownload = "https://github.com/$repo/releases/download/$tag"
+
+          $portableName = "AI-Local-Studio-$tag-portable.exe"
+          $portablePath = "dist-release/$portableName"
+          Copy-Item "src-tauri/target/release/ai-local-studio.exe" $portablePath
+          $portableHash = (Get-FileHash -Algorithm SHA256 $portablePath).Hash.ToLower()
+          $portableSize = (Get-Item $portablePath).Length
+
+          $setupObj = $null
           $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
           if ($nsis) {
-            Copy-Item $nsis.FullName "dist-release/AI-Local-Studio-$ver-setup.exe"
+            $setupName = "AI-Local-Studio-$tag-setup.exe"
+            $setupPath = "dist-release/$setupName"
+            Copy-Item $nsis.FullName $setupPath
+            $setupHash = (Get-FileHash -Algorithm SHA256 $setupPath).Hash.ToLower()
+            $setupSize = (Get-Item $setupPath).Length
+            $setupObj = @{
+              name   = $setupName
+              url    = "$baseDownload/$setupName"
+              sha256 = $setupHash
+              size   = $setupSize
+            }
           }
+
+          $manifest = @{
+            version      = $ver
+            tag          = $tag
+            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            notes        = "AI Local Studio $tag - Chat & Tài liệu (Cherry Studio) + PC GUI Agent + Tự động cập nhật."
+            setup        = $setupObj
+            portable     = @{
+              name   = $portableName
+              url    = "$baseDownload/$portableName"
+              sha256 = $portableHash
+              size   = $portableSize
+            }
+          }
+
+          $manifest | ConvertTo-Json -Depth 5 | Out-File -Encoding utf8NoBOM "dist-release/update-manifest.json"
+          Get-Content "dist-release/update-manifest.json"
           Get-ChildItem dist-release
 
       - name: Upload Windows build artifacts
@@ -57,13 +94,14 @@ jobs:
           files: dist-release/*
           generate_release_notes: true
           body: |
-            ## AI Local Studio — Cherry Studio + PC GUI Agent (Rust + Tauri v2)
+            ## AI Local Studio — Cherry Studio + PC GUI Agent + Tự động cập nhật (Rust + Tauri v2)
 
             ### Tải về cho Windows 10/11 (x64)
             - **`AI-Local-Studio-*-setup.exe`**: Bộ cài đặt Windows (tạo shortcut Desktop & Start Menu).
             - **`AI-Local-Studio-*-portable.exe`**: Bản chạy ngay không cần cài đặt (chỉ cần nhấp đúp).
+            - **`update-manifest.json`**: Tệp kê khai SHA-256 dùng cho cơ chế **Tự động cập nhật trong app** (từ bản `v0.3.0` trở đi, bạn không cần lên GitHub tải lại thủ công!).
 
             ### Tính năng chính
-            - **💬 Chat & Đọc Tài liệu (giống Cherry Studio):** Tự quét model từ Ollama (`qwen3-vl:8b-instruct`), hỗ trợ thư mục hội thoại, trợ lý prompt mẫu, dán ảnh `Ctrl+V` / kéo thả, đọc trực tiếp **PDF, DOCX, XLSX/XLS, CSV, TXT, Code** với bộ lọc đoạn liên quan tối ưu cho **RTX 3060 12GB VRAM**.
-            - **🖥️ PC GUI Agent (giống OpenClaw / UI-TARS Desktop):** Chụp màn hình đa màn hình, tọa độ chuẩn hóa `[0..1000]` cho Qwen3-VL, điều khiển chuột/bàn phím/tổ hợp phím (và tùy chọn Shell an toàn).
-            - **🛡️ 2 chế độ an toàn:** **Hỏi xác nhận từng bước** (hiển thị ảnh + tâm ngắm đỏ trước khi bấm) hoặc **Tự chạy liên tục**, kèm nút & phím **DỪNG KHẨN CẤP (`Esc`)**.
+            - **🚀 Tự động cập nhật (Auto-Update):** Tự kiểm tra bản mới trên GitHub Releases khi mở app, tải ngầm có thanh tiến trình, xác thực toàn vẹn **SHA-256**, tự cài đặt (NSIS silent `/S` hoặc tự thay thế file Portable kèm sao lưu `.bak`) và tự khởi động lại.
+            - **💬 Chat & Đọc Tài liệu (Cherry Studio):** Tự quét model Ollama (`qwen3-vl:8b-instruct`), hỗ trợ thư mục hội thoại, trợ lý prompt mẫu, dán ảnh `Ctrl+V`, đọc trực tiếp **PDF, DOCX, XLSX/XLS, CSV, TXT, Code** với bộ lọc đoạn liên quan tối ưu cho **RTX 3060 12GB VRAM**.
+            - **🖥️ PC GUI Agent (OpenClaw / UI-TARS):** Chụp màn hình đa màn hình, tọa độ chuẩn hóa `[0..1000]` cho Qwen3-VL, điều khiển chuột/bàn phím/tổ hợp phím, 2 chế độ **🛡️ Hỏi từng bước** (vòng ngắm đỏ) & **⚡ Tự chạy liên tục** + **🛑 Dừng khẩn cấp (`Esc`)**.

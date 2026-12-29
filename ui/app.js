@@ -19,6 +19,10 @@ const state = {
   agentMode: "confirm",
   agentRunning: false,
   agentLogs: [],
+  // Auto-Updater
+  appInfo: { version: "0.3.0", install_mode: "portable" },
+  pendingUpdate: null,
+  isUpdating: false,
 };
 
 // ==================== DOM SHORTCUTS ====================
@@ -31,6 +35,7 @@ async function init() {
   bindAgentEvents();
   bindAssistantEvents();
   bindSettingsEvents();
+  bindUpdateEvents();
   bindGlobalShortcuts();
 
   try {
@@ -42,6 +47,7 @@ async function init() {
   }
 
   await Promise.all([
+    loadAppInfo(),
     loadFolders(),
     loadAssistants(),
     loadConversations(),
@@ -56,6 +62,11 @@ async function init() {
   }
 
   await setupTauriEventListeners();
+
+  // Background auto-check for updates on startup
+  if (state.settings?.auto_check_updates !== false) {
+    checkForAppUpdates(false);
+  }
 }
 
 async function setupTauriEventListeners() {
@@ -102,6 +113,10 @@ async function setupTauriEventListeners() {
     if (stepEvt.screenshot_b64) {
       displayAgentScreenshot(stepEvt.screenshot_b64, stepEvt.x_pct, stepEvt.y_pct, stepEvt.screen_x, stepEvt.screen_y);
     }
+  });
+
+  await listen("update-progress", (event) => {
+    renderUpdateProgress(event.payload);
   });
 }
 
@@ -995,6 +1010,8 @@ function applySettingsToUI() {
   $("set-agent-delay").value = String(s.agent_step_delay_ms);
   $("set-agent-img-width").value = String(s.agent_max_image_width);
   $("set-agent-allow-shell").checked = Boolean(s.agent_allow_shell);
+  $("set-auto-check-updates").checked = s.auto_check_updates !== false;
+  $("set-auto-install-updates").checked = Boolean(s.auto_install_updates);
 
   // Sync PC Agent view controls
   setAgentMode(s.agent_mode);
@@ -1047,6 +1064,8 @@ function bindSettingsEvents() {
       agent_step_delay_ms: Number($("set-agent-delay").value || 900),
       agent_allow_shell: $("set-agent-allow-shell").checked,
       agent_max_image_width: Number($("set-agent-img-width").value || 1280),
+      auto_check_updates: $("set-auto-check-updates").checked,
+      auto_install_updates: $("set-auto-install-updates").checked,
     };
     try {
       await invoke("save_settings", { settings: updated });
@@ -1058,6 +1077,119 @@ function bindSettingsEvents() {
       showToast("Lỗi lưu cài đặt: " + err, "error");
     }
   });
+}
+
+// ==================== AUTO-UPDATER ====================
+async function loadAppInfo() {
+  try {
+    const info = await invoke("get_app_info");
+    state.appInfo = info;
+    $("app-version-badge").textContent = `v${info.version}`;
+    const modeLabel =
+      info.install_mode === "nsis"
+        ? "Bộ cài Windows (NSIS)"
+        : info.install_mode === "portable"
+        ? "Bản chạy ngay (Portable)"
+        : "Desktop";
+    $("app-install-mode-badge").textContent = modeLabel;
+  } catch {
+    // Ignore on non-Tauri preview
+  }
+}
+
+function bindUpdateEvents() {
+  $("btn-check-updates").addEventListener("click", () => checkForAppUpdates(true));
+  $("btn-banner-install-update").addEventListener("click", () => triggerInstallUpdate());
+  $("btn-settings-install-update").addEventListener("click", () => triggerInstallUpdate());
+  $("btn-banner-dismiss-update").addEventListener("click", () => {
+    $("update-banner").classList.add("hidden");
+  });
+}
+
+async function checkForAppUpdates(manual = false) {
+  const statusEl = $("settings-update-status");
+  if (manual) {
+    statusEl.textContent = "⏳ Đang kiểm tra bản mới trên GitHub Releases...";
+    statusEl.style.borderColor = "var(--accent)";
+  }
+
+  try {
+    const res = await invoke("check_app_updates");
+    if (res.update_available && res.download_url) {
+      state.pendingUpdate = res;
+      const sizeMb = res.asset_size > 0 ? ` (${(res.asset_size / 1048576).toFixed(1)} MB)` : "";
+      const summary = `Có phiên bản mới v${res.latest_version}${sizeMb} (hiện tại v${res.current_version}). Bấm cập nhật để tự tải & khởi động lại!`;
+      $("update-banner-text").textContent = summary;
+      $("update-banner").classList.remove("hidden");
+
+      statusEl.textContent = `🚀 ${summary}`;
+      statusEl.style.borderColor = "var(--success)";
+      $("btn-settings-install-update").classList.remove("hidden");
+
+      if (manual) {
+        showToast(`Đã tìm thấy phiên bản mới v${res.latest_version}!`, "success");
+      }
+
+      // Hands-free auto-install when user enabled it
+      if (!manual && state.settings?.auto_install_updates) {
+        showToast(`Đang tự động cập nhật lên v${res.latest_version}...`, "info");
+        await triggerInstallUpdate();
+      }
+    } else {
+      state.pendingUpdate = null;
+      $("btn-settings-install-update").classList.add("hidden");
+      statusEl.textContent = `✅ Bạn đang dùng phiên bản mới nhất (v${res.current_version}).`;
+      statusEl.style.borderColor = "var(--success)";
+      if (manual) {
+        showToast(`Bạn đang ở bản mới nhất (v${res.current_version})`, "success");
+      }
+    }
+  } catch (err) {
+    if (manual) {
+      statusEl.textContent = `❌ ${err}`;
+      statusEl.style.borderColor = "var(--danger)";
+      showToast(String(err), "error");
+    }
+  }
+}
+
+function renderUpdateProgress(p) {
+  const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
+  $("update-progress-wrap").classList.remove("hidden");
+  $("update-progress-fill").style.width = `${pct}%`;
+  $("update-progress-label").textContent = `${Math.round(pct)}%`;
+  $("update-banner-text").textContent = p.message || "Đang tải bản cập nhật...";
+
+  $("settings-update-progress").classList.remove("hidden");
+  $("settings-update-progress-fill").style.width = `${pct}%`;
+  $("settings-update-progress-label").textContent = `${Math.round(pct)}%`;
+  $("settings-update-status").textContent = p.message || "Đang tải bản cập nhật...";
+}
+
+async function triggerInstallUpdate() {
+  if (state.isUpdating || !state.pendingUpdate || !state.pendingUpdate.download_url) return;
+  state.isUpdating = true;
+  $("btn-banner-install-update").disabled = true;
+  $("btn-settings-install-update").disabled = true;
+  $("btn-check-updates").disabled = true;
+  $("update-banner").classList.remove("hidden");
+
+  try {
+    await invoke("download_and_install_update", {
+      downloadUrl: state.pendingUpdate.download_url,
+      assetName: state.pendingUpdate.asset_name || `AI-Local-Studio-v${state.pendingUpdate.latest_version}.exe`,
+      expectedSha256: state.pendingUpdate.expected_sha256 || null,
+      installMode: state.pendingUpdate.install_mode || "portable",
+    });
+  } catch (err) {
+    state.isUpdating = false;
+    $("btn-banner-install-update").disabled = false;
+    $("btn-settings-install-update").disabled = false;
+    $("btn-check-updates").disabled = false;
+    $("settings-update-status").textContent = `❌ Lỗi cập nhật: ${err}`;
+    $("settings-update-status").style.borderColor = "var(--danger)";
+    showToast("Lỗi cập nhật: " + err, "error");
+  }
 }
 
 function escapeHtmlSimple(str) {

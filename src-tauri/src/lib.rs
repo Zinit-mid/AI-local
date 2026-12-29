@@ -2,6 +2,7 @@ pub mod db;
 pub mod docs;
 pub mod llm;
 pub mod pc_agent;
+pub mod updater;
 
 use db::{AppSettings, Assistant, AttachedDoc, ChatMessage, Conversation, Database, Folder};
 use docs::{build_document_context, parse_document_file};
@@ -11,6 +12,10 @@ use pc_agent::{
     norm_to_percent, norm_to_screen, request_next_agent_action, AgentRuntime, AgentStepEvent,
     AgentUserDecision, CapturedScreen, MonitorInfo,
 };
+use updater::{
+    check_for_updates, detect_current_install_mode, download_and_verify_update,
+    launch_self_update_installer, UpdateCheckResult, UpdateProgressEvent, APP_VERSION,
+};
 
 use serde::Serialize;
 use std::path::PathBuf;
@@ -18,6 +23,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::oneshot;
+
+#[derive(Debug, Clone, Serialize)]
+struct AppInfo {
+    version: String,
+    install_mode: String,
+}
 
 pub struct AppState {
     pub db: Arc<Database>,
@@ -738,6 +749,59 @@ async fn start_pc_agent(
     Ok(())
 }
 
+// ---------------- Auto-Updater ----------------
+
+#[tauri::command]
+fn get_app_info() -> AppInfo {
+    AppInfo {
+        version: APP_VERSION.to_string(),
+        install_mode: detect_current_install_mode().to_string(),
+    }
+}
+
+#[tauri::command]
+async fn check_app_updates() -> Result<UpdateCheckResult, String> {
+    check_for_updates().await
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+    expected_sha256: Option<String>,
+    install_mode: String,
+) -> Result<(), String> {
+    let app_for_progress = app.clone();
+    let downloaded_path = download_and_verify_update(
+        &download_url,
+        &asset_name,
+        expected_sha256.as_deref(),
+        move |progress| {
+            let _ = app_for_progress.emit("update-progress", progress);
+        },
+    )
+    .await?;
+
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgressEvent {
+            stage: "installing".into(),
+            downloaded: 0,
+            total: 0,
+            percent: 100.0,
+            message: "Đang áp dụng bản cập nhật và tự khởi động lại ứng dụng...".into(),
+        },
+    );
+
+    launch_self_update_installer(&downloaded_path, &install_mode)?;
+
+    // Give the UI a brief moment to render the restarting status before closing
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    app.exit(0);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -784,7 +848,10 @@ pub fn run() {
             capture_screen_preview,
             start_pc_agent,
             approve_agent_step,
-            stop_pc_agent
+            stop_pc_agent,
+            get_app_info,
+            check_app_updates,
+            download_and_install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running AI Local Studio");

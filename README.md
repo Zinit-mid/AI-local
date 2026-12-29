@@ -23,6 +23,10 @@
 - **🛑 Dừng khẩn cấp tức thì:** Bấm nút đỏ **DỪNG KHẨN CẤP** hoặc nhấn phím **`Esc`** bất kỳ lúc nào để cắt vòng lặp ngay lập tức.
 - **Tùy chọn Shell an toàn:** Quyền chạy lệnh PowerShell/CMD mặc định **TẮT**, chỉ kích hoạt khi bạn chủ động tick bật.
 
+### 3. 🚀 Tự động cập nhật (Auto-Update — từ v0.3.0)
+- **Tự kiểm tra bản mới mỗi khi mở app** từ GitHub Releases (`update-manifest.json`, không bị giới hạn rate limit).
+- **Cập nhật 1 chạm hoặc tự động hoàn toàn:** Tải bản mới ngay trong ứng dụng với thanh tiến trình, xác thực mã toàn vẹn **SHA-256**, tự nhận diện bạn đang dùng **bản Setup (NSIS)** hay **bản Portable** để tự cài đè an toàn (có cơ chế dự phòng `.bak` cho Portable) và tự khởi động lại ứng dụng mà không cần tải thủ công.
+
 ---
 
 ## Cài đặt & Sử dụng trên Windows 10/11

@@ -5,6 +5,10 @@ use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub ollama_base_url: String,
@@ -18,6 +22,10 @@ pub struct AppSettings {
     pub agent_step_delay_ms: u64,
     pub agent_allow_shell: bool,
     pub agent_max_image_width: u32,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub auto_install_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -34,6 +42,8 @@ impl Default for AppSettings {
             agent_step_delay_ms: 900,
             agent_allow_shell: false,
             agent_max_image_width: 1280,
+            auto_check_updates: true,
+            auto_install_updates: false,
         }
     }
 }

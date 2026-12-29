@@ -1,6 +1,6 @@
 [package]
 name = "ai-local-studio"
-version = "0.2.0"
+version = "0.3.0"
 description = "AI Local Studio - Local AI Workspace (Cherry Studio + PC GUI Agent) powered by Rust & Tauri"
 authors = ["Zinit-mid"]
 edition = "2021"
@@ -32,6 +32,7 @@ calamine = "0.41"
 pdf-extract = "0.7"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
 
 [profile.release]
 panic = "abort"
