@@ -25,16 +25,12 @@ jobs:
         with:
           workspaces: "src-tauri -> target"
 
-      - name: Install Tauri CLI v2 (prebuilt)
-        uses: taiki-e/install-action@tauri-cli
-
       - name: Run Rust unit tests
         working-directory: src-tauri
         run: cargo test --verbose
 
       - name: Build Tauri Windows app (Portable EXE + NSIS Installer)
-        working-directory: src-tauri
-        run: cargo tauri build
+        run: npx --yes @tauri-apps/cli@2 build
 
       - name: Stage release files
         shell: pwsh
