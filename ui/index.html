@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Local Studio — Cherry Studio + PC Agent</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Icon Rail -->
+    <aside class="nav-rail">
+      <div class="brand-logo" title="AI Local Studio v0.2.0">
+        <span class="brand-dot"></span>
+      </div>
+
+      <nav class="nav-items">
+        <button class="nav-btn active" data-view="chat" title="Chat & Tài liệu (Cherry Studio)">
+          <span class="nav-icon">💬</span>
+          <span class="nav-label">Chat</span>
+        </button>
+        <button class="nav-btn" data-view="agent" title="PC Agent (UI-TARS / OpenClaw)">
+          <span class="nav-icon">🖥️</span>
+          <span class="nav-label">PC Agent</span>
+        </button>
+        <button class="nav-btn" data-view="assistants" title="Trợ lý & Mẫu Prompt">
+          <span class="nav-icon">✨</span>
+          <span class="nav-label">Trợ lý</span>
+        </button>
+        <button class="nav-btn" data-view="settings" title="Cài đặt Ollama & Hệ thống">
+          <span class="nav-icon">⚙️</span>
+          <span class="nav-label">Cài đặt</span>
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <button id="ollama-pill-rail" class="status-dot-btn offline" title="Trạng thái Ollama — bấm để kiểm tra lại">
+          <span class="dot"></span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace Container -->
+    <main class="workspace">
+      <!-- ==================== VIEW 1: CHAT & DOCUMENTS ==================== -->
+      <section id="view-chat" class="view active">
+        <aside class="chat-sidebar">
+          <div class="sidebar-header">
+            <button id="btn-new-chat" class="btn btn-primary btn-full">+ Cuộc trò chuyện mới</button>
+          </div>
+
+          <div class="sidebar-search">
+            <input id="conv-search" type="text" placeholder="🔍 Tìm cuộc trò chuyện..." />
+          </div>
+
+          <div class="folder-strip">
+            <div id="folder-pills" class="folder-pills"></div>
+            <button id="btn-add-folder" class="btn-icon-sm" title="Tạo thư mục mới">+</button>
+          </div>
+
+          <div id="conv-list" class="conv-list"></div>
+        </aside>
+
+        <div class="chat-main">
+          <!-- Chat Header -->
+          <header class="chat-header">
+            <div class="chat-title-wrap">
+              <input id="chat-title-input" class="chat-title-input" value="Cuộc trò chuyện mới" title="Bấm để đổi tên cuộc trò chuyện" />
+              <span id="ollama-badge" class="badge badge-offline">● Đang kết nối Ollama...</span>
+            </div>
+
+            <div class="chat-controls">
+              <select id="chat-assistant-select" class="select-compact" title="Chọn trợ lý / System Prompt"></select>
+              <select id="chat-model-select" class="select-compact" title="Chọn model Ollama"></select>
+              <button id="btn-refresh-models" class="btn btn-ghost btn-sm" title="Quét lại danh sách model Ollama">🔄</button>
+              <button id="btn-clear-chat" class="btn btn-ghost btn-sm" title="Xóa lịch sử tin nhắn hiện tại">🗑️</button>
+            </div>
+          </header>
+
+          <!-- Attached Documents Strip -->
+          <div class="docs-strip">
+            <div class="docs-strip-left">
+              <span class="docs-label">📚 Tài liệu gắn kèm:</span>
+              <div id="attached-docs-list" class="attached-docs-list">
+                <span class="muted-hint">Chưa có tài liệu (hỗ trợ PDF, DOCX, XLSX, CSV, TXT, Code)</span>
+              </div>
+            </div>
+            <button id="btn-attach-doc" class="btn btn-secondary btn-sm">📎 Đính kèm tài liệu</button>
+          </div>
+
+          <!-- Messages Feed -->
+          <div id="chat-messages" class="chat-messages"></div>
+
+          <!-- Composer -->
+          <div class="composer-wrap">
+            <div id="pending-images" class="pending-images"></div>
+            <div class="composer-box">
+              <div class="composer-tools">
+                <button id="btn-attach-image" class="btn btn-ghost btn-sm" title="Đính kèm ảnh từ máy (hoặc dán Ctrl+V)">🖼️ Ảnh</button>
+                <button id="btn-attach-doc-2" class="btn btn-ghost btn-sm" title="Đính kèm PDF / Word / Excel / Code">📄 Tài liệu</button>
+                <input id="hidden-image-input" type="file" accept="image/*" multiple hidden />
+                <span class="composer-hint">Hỗ trợ dán ảnh trực tiếp bằng <b>Ctrl+V</b> · Enter để gửi · Shift+Enter xuống dòng</span>
+              </div>
+              <div class="composer-row">
+                <textarea id="chat-input" rows="2" placeholder="Nhập câu hỏi, dán đoạn cần dịch, hoặc hỏi về tài liệu PDF/Word/Excel đã đính kèm..."></textarea>
+                <div class="composer-actions">
+                  <button id="btn-send-chat" class="btn btn-primary">Gửi</button>
+                  <button id="btn-stop-chat" class="btn btn-danger hidden">⏹ Dừng</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 2: PC GUI AGENT ==================== -->
+      <section id="view-agent" class="view">
+        <div class="agent-topbar">
+          <div class="agent-goal-row">
+            <div class="agent-title-block">
+              <h2>🖥️ PC GUI Agent</h2>
+              <span class="badge badge-cyan">Qwen3-VL Grounding · OpenClaw / UI-TARS</span>
+            </div>
+            <div class="agent-emergency-wrap">
+              <button id="btn-agent-start" class="btn btn-primary">▶ Chạy PC Agent</button>
+              <button id="btn-agent-stop" class="btn btn-danger btn-emergency" disabled>🛑 DỪNG KHẨN CẤP (Esc)</button>
+            </div>
+          </div>
+
+          <div class="agent-prompt-row">
+            <input id="agent-goal-input" type="text" placeholder="Ví dụ: Mở Notepad và gõ 'Xin chào từ AI Local', hoặc mở trình duyệt tìm giá vàng hôm nay..." />
+            <div class="agent-presets">
+              <button class="chip-btn" data-preset="Mở Notepad và gõ danh sách 3 việc cần làm hôm nay">📝 Mở Notepad</button>
+              <button class="chip-btn" data-preset="Chụp màn hình và kiểm tra xem cửa sổ nào đang mở, sau đó báo cáo lại cho tôi">👀 Quan sát màn hình</button>
+              <button class="chip-btn" data-preset="Mở máy tính Calculator trên Windows và tính 125 * 48">🧮 Mở Calculator</button>
+            </div>
+          </div>
+
+          <div class="agent-config-bar">
+            <div class="mode-toggle" role="group" aria-label="Chế độ an toàn">
+              <button id="mode-confirm-btn" class="mode-btn active" data-mode="confirm">🛡️ Hỏi từng bước (An toàn)</button>
+              <button id="mode-auto-btn" class="mode-btn" data-mode="auto">⚡ Tự chạy liên tục</button>
+            </div>
+
+            <div class="agent-inline-opts">
+              <label>
+                <span>Model:</span>
+                <select id="agent-model-select" class="select-compact"></select>
+              </label>
+              <label>
+                <span>Màn hình:</span>
+                <select id="agent-monitor-select" class="select-compact"></select>
+              </label>
+              <label>
+                <span>Max bước:</span>
+                <input id="agent-max-steps" type="number" min="1" max="50" value="15" class="input-num-sm" />
+              </label>
+              <label>
+                <span>Trễ (ms):</span>
+                <input id="agent-delay-ms" type="number" min="200" max="10000" step="100" value="900" class="input-num-sm" />
+              </label>
+              <label class="checkbox-inline" title="Bật nếu cho phép AI chạy lệnh PowerShell/CMD trên máy">
+                <input id="agent-allow-shell" type="checkbox" />
+                <span>⚠️ Cho phép Shell</span>
+              </label>
+              <button id="btn-test-capture" class="btn btn-secondary btn-sm">📷 Chụp thử</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="agent-body">
+          <!-- Left: Live Screen Canvas & Approval Card -->
+          <div class="agent-stage">
+            <div id="agent-status-banner" class="agent-status-banner status-idle">
+              <span id="agent-status-text">Sẵn sàng. Chọn chế độ Hỏi từng bước hoặc Tự chạy rồi bấm Chạy PC Agent.</span>
+              <span id="agent-step-counter" class="badge">Bước 0/15</span>
+            </div>
+
+            <!-- Approval Card (visible in confirm mode when awaiting approval) -->
+            <div id="agent-approval-card" class="approval-card hidden">
+              <div class="approval-header">
+                <span class="approval-badge">🛡️ CHỜ BẠN XÁC NHẬN HÀNH ĐỘNG</span>
+                <span id="approval-coords" class="mono-tag"></span>
+              </div>
+              <div id="approval-action" class="approval-action"></div>
+              <div id="approval-thought" class="approval-thought"></div>
+              <div class="approval-buttons">
+                <button id="btn-approve-step" class="btn btn-success">✅ Chấp nhận &amp; Thực thi</button>
+                <button id="btn-skip-step" class="btn btn-secondary">⏭️ Bỏ qua bước này</button>
+                <button id="btn-reject-stop" class="btn btn-danger">🛑 Từ chối &amp; Dừng</button>
+              </div>
+            </div>
+
+            <!-- Screenshot Preview with Red Crosshair Overlay -->
+            <div class="screen-frame">
+              <div id="screen-placeholder" class="screen-placeholder">
+                <div class="placeholder-icon">🖥️</div>
+                <p>Ảnh chụp màn hình và tọa độ chuột dự kiến của AI sẽ hiển thị tại đây.</p>
+                <p class="muted-hint">Mẹo: Bấm <b>📷 Chụp thử</b> để kiểm tra màn hình trước khi chạy Agent.</p>
+              </div>
+              <div id="screen-canvas-wrap" class="screen-canvas-wrap hidden">
+                <img id="agent-screen-img" alt="Màn hình hiện tại" />
+                <div id="agent-crosshair" class="crosshair hidden">
+                  <div class="crosshair-ring"></div>
+                  <div class="crosshair-dot"></div>
+                  <div id="crosshair-label" class="crosshair-label"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Step Timeline -->
+          <div class="agent-timeline">
+            <div class="timeline-header">
+              <h3>📋 Nhật ký từng bước</h3>
+              <button id="btn-clear-agent-log" class="btn btn-ghost btn-sm">Xóa log</button>
+            </div>
+            <div id="agent-log-list" class="agent-log-list">
+              <div class="muted-hint empty-log">Chưa có bước nào được ghi lại.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 3: ASSISTANTS / PROMPTS ==================== -->
+      <section id="view-assistants" class="view">
+        <div class="page-container">
+          <div class="page-header">
+            <div>
+              <h2>✨ Trợ lý &amp; Mẫu Prompt</h2>
+              <p class="muted-hint">Tạo sẵn các vai trò làm việc (Đọc hợp đồng, Dịch thuật, Lập trình, OCR...) giống Cherry Studio.</p>
+            </div>
+            <button id="btn-new-assistant" class="btn btn-primary">+ Tạo trợ lý mới</button>
+          </div>
+
+          <div id="assistants-grid" class="assistants-grid"></div>
+
+          <!-- Assistant Editor Panel -->
+          <div id="assistant-editor" class="card editor-card hidden">
+            <h3 id="assistant-editor-title">Tạo trợ lý mới</h3>
+            <input type="hidden" id="asst-id" />
+            <div class="form-grid-2">
+              <label class="field">
+                <span>Biểu tượng (Emoji)</span>
+                <input id="asst-icon" type="text" value="🤖" maxlength="4" />
+              </label>
+              <label class="field">
+                <span>Tên trợ lý</span>
+                <input id="asst-name" type="text" placeholder="Ví dụ: Chuyên gia Excel" />
+              </label>
+            </div>
+            <div class="form-grid-2">
+              <label class="field">
+                <span>Mô tả ngắn</span>
+                <input id="asst-desc" type="text" placeholder="Giúp viết công thức Excel &amp; VBA..." />
+              </label>
+              <label class="field">
+                <span>Temperature (0.0 – 1.0, để trống = mặc định)</span>
+                <input id="asst-temp" type="number" step="0.05" min="0" max="1.5" placeholder="0.2" />
+              </label>
+            </div>
+            <label class="field">
+              <span>System Prompt (Hướng dẫn vai trò cho AI)</span>
+              <textarea id="asst-prompt" rows="5" placeholder="Bạn là chuyên gia..."></textarea>
+            </label>
+            <div class="form-actions">
+              <button id="btn-save-assistant" class="btn btn-primary">💾 Lưu trợ lý</button>
+              <button id="btn-cancel-assistant" class="btn btn-ghost">Hủy</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 4: SETTINGS ==================== -->
+      <section id="view-settings" class="view">
+        <div class="page-container">
+          <div class="page-header">
+            <div>
+              <h2>⚙️ Cài đặt Ollama &amp; Hệ thống</h2>
+              <p class="muted-hint">Tối ưu sẵn cho Ollama chạy cục bộ trên RTX 3060 12GB VRAM với <code>qwen3-vl:8b-instruct</code>.</p>
+            </div>
+            <button id="btn-save-settings" class="btn btn-primary">💾 Lưu cài đặt</button>
+          </div>
+
+          <div class="settings-grid">
+            <!-- Ollama Connection Card -->
+            <div class="card">
+              <h3>🦙 Kết nối Ollama / Local AI Server</h3>
+              <label class="field">
+                <span>Base URL (OpenAI-compatible)</span>
+                <div class="input-with-btn">
+                  <input id="set-ollama-url" type="text" placeholder="http://127.0.0.1:11434/v1" />
+                  <button id="btn-test-ollama" class="btn btn-secondary">🔍 Kiểm tra &amp; Quét Model</button>
+                </div>
+              </label>
+              <div id="settings-ollama-status" class="status-box"></div>
+
+              <div class="models-table-wrap">
+                <h4>Model đã cài trong Ollama</h4>
+                <table class="models-table">
+                  <thead>
+                    <tr>
+                      <th>Tên Model</th>
+                      <th>Khả năng</th>
+                      <th>Tham số / Quant</th>
+                      <th>Dung lượng</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="settings-models-tbody">
+                    <tr><td colspan="5" class="muted-hint">Bấm "Kiểm tra &amp; Quét Model" để tải danh sách.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Chat & Document Settings -->
+            <div class="card">
+              <h3>💬 Chat &amp; Đọc Tài liệu</h3>
+              <div class="form-grid-2">
+                <label class="field">
+                  <span>Model mặc định</span>
+                  <input id="set-default-model" type="text" placeholder="qwen3-vl:8b-instruct" />
+                </label>
+                <label class="field">
+                  <span>Temperature mặc định</span>
+                  <input id="set-temperature" type="number" step="0.05" min="0" max="1.5" />
+                </label>
+                <label class="field">
+                  <span>Timeout mỗi yêu cầu (giây)</span>
+                  <input id="set-timeout" type="number" min="30" max="600" />
+                </label>
+                <label class="field">
+                  <span>Số đoạn tài liệu tối đa gửi kèm (RAG)</span>
+                  <input id="set-max-chunks" type="number" min="1" max="20" />
+                </label>
+                <label class="field">
+                  <span>Kích thước mỗi đoạn (ký tự)</span>
+                  <input id="set-chunk-size" type="number" min="400" max="5000" step="100" />
+                </label>
+              </div>
+            </div>
+
+            <!-- PC Agent Defaults -->
+            <div class="card">
+              <h3>🖥️ Mặc định PC GUI Agent</h3>
+              <div class="form-grid-2">
+                <label class="field">
+                  <span>Chế độ mặc định</span>
+                  <select id="set-agent-mode">
+                    <option value="confirm">🛡️ Hỏi từng bước (An toàn)</option>
+                    <option value="auto">⚡ Tự chạy liên tục</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Số bước tối đa / tác vụ</span>
+                  <input id="set-agent-max-steps" type="number" min="1" max="50" />
+                </label>
+                <label class="field">
+                  <span>Độ trễ giữa các bước (ms)</span>
+                  <input id="set-agent-delay" type="number" min="200" max="10000" step="100" />
+                </label>
+                <label class="field">
+                  <span>Chiều rộng ảnh màn hình gửi AI (px)</span>
+                  <input id="set-agent-img-width" type="number" min="640" max="1920" step="64" />
+                </label>
+              </div>
+              <label class="checkbox-inline" style="margin-top: 10px;">
+                <input id="set-agent-allow-shell" type="checkbox" />
+                <span>⚠️ Cho phép PC Agent thực thi lệnh Shell (PowerShell/CMD) mặc định</span>
+              </label>
+            </div>
+
+            <!-- RTX 3060 12GB Tips Card -->
+            <div class="card tips-card">
+              <h3>🎮 Mẹo tối ưu cho RTX 3060 12GB VRAM</h3>
+              <ul>
+                <li><b>Model khuyên dùng:</b> <code>qwen3-vl:8b-instruct</code> (~6.5 GB VRAM) — vừa đọc ảnh, vừa điều khiển PC, vừa dịch &amp; đọc PDF/Word/Excel cực mượt.</li>
+                <li><b>Tiết kiệm VRAM:</b> Đảm bảo đã đặt biến môi trường <code>OLLAMA_KV_CACHE_TYPE=q8_0</code> và <code>OLLAMA_ORIGINS=*</code>.</li>
+                <li><b>Chơi game nặng không lo tốn VRAM:</b> Ollama tự xả VRAM sau 5 phút không dùng, hoặc chạy nhanh <code>ollama stop qwen3-vl:8b-instruct</code> trước khi vào game.</li>
+                <li><b>Chiều rộng ảnh 1280px:</b> Giữ 1280px để Qwen3-VL đọc rõ chữ nút bấm trên Windows mà vẫn tốn ít VRAM token nhất.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Image Lightbox Modal -->
+  <div id="lightbox" class="lightbox hidden">
+    <img id="lightbox-img" alt="Xem ảnh lớn" />
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

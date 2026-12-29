@@ -1,0 +1,1070 @@
+import { invoke, listen, pickDocumentFiles, showToast } from "./js/api.js";
+import { renderMarkdown, bindCopyButtons } from "./js/markdown.js";
+
+const state = {
+  settings: null,
+  ollama: { connected: false, models: [] },
+  folders: [],
+  assistants: [],
+  conversations: [],
+  activeFolderId: "all",
+  activeConvId: null,
+  messages: [],
+  attachedDocs: [],
+  pendingImages: [], // data URLs
+  isStreaming: false,
+  streamingText: "",
+  // PC Agent
+  monitors: [],
+  agentMode: "confirm",
+  agentRunning: false,
+  agentLogs: [],
+};
+
+// ==================== DOM SHORTCUTS ====================
+const $ = (id) => document.getElementById(id);
+
+// ==================== BOOTSTRAP ====================
+async function init() {
+  bindNavigation();
+  bindChatEvents();
+  bindAgentEvents();
+  bindAssistantEvents();
+  bindSettingsEvents();
+  bindGlobalShortcuts();
+
+  try {
+    state.settings = await invoke("get_settings");
+    state.agentMode = state.settings.agent_mode || "confirm";
+    applySettingsToUI();
+  } catch (err) {
+    showToast("Lỗi tải cài đặt: " + err, "error");
+  }
+
+  await Promise.all([
+    loadFolders(),
+    loadAssistants(),
+    loadConversations(),
+    refreshOllama(false),
+    loadMonitors(),
+  ]);
+
+  if (state.conversations.length === 0) {
+    await createNewConversation();
+  } else {
+    await selectConversation(state.conversations[0].id);
+  }
+
+  await setupTauriEventListeners();
+}
+
+async function setupTauriEventListeners() {
+  await listen("chat-delta", (event) => {
+    const { conversation_id, delta } = event.payload;
+    if (conversation_id !== state.activeConvId) return;
+    state.streamingText += delta;
+    updateStreamingBubble(state.streamingText);
+  });
+
+  await listen("chat-done", async (event) => {
+    const { conversation_id } = event.payload;
+    setStreamingUI(false);
+    if (conversation_id === state.activeConvId) {
+      await loadMessages(conversation_id);
+      await loadConversations();
+    }
+  });
+
+  await listen("agent-status", (event) => {
+    const { status, step, max_steps, message } = event.payload;
+    const banner = $("agent-status-banner");
+    banner.className = `agent-status-banner status-${status}`;
+    $("agent-status-text").textContent = message;
+    $("agent-step-counter").textContent = `Bước ${step}/${max_steps}`;
+
+    const isDone = ["done", "error", "stopped", "idle"].includes(status);
+    setAgentRunningUI(!isDone);
+    if (isDone) {
+      $("agent-approval-card").classList.add("hidden");
+    }
+  });
+
+  await listen("agent-pending-action", (event) => {
+    const stepEvt = event.payload;
+    showPendingApproval(stepEvt);
+  });
+
+  await listen("agent-step-logged", (event) => {
+    const stepEvt = event.payload;
+    $("agent-approval-card").classList.add("hidden");
+    state.agentLogs.unshift(stepEvt);
+    renderAgentLogs();
+    if (stepEvt.screenshot_b64) {
+      displayAgentScreenshot(stepEvt.screenshot_b64, stepEvt.x_pct, stepEvt.y_pct, stepEvt.screen_x, stepEvt.screen_y);
+    }
+  });
+}
+
+// ==================== NAVIGATION & GLOBAL KEYS ====================
+function bindNavigation() {
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.view;
+      switchView(target);
+    });
+  });
+
+  $("ollama-pill-rail").addEventListener("click", () => refreshOllama(true));
+
+  $("lightbox").addEventListener("click", () => {
+    $("lightbox").classList.add("hidden");
+  });
+}
+
+function switchView(viewName) {
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === viewName);
+  });
+  document.querySelectorAll(".view").forEach((v) => {
+    v.classList.toggle("active", v.id === `view-${viewName}`);
+  });
+}
+
+function bindGlobalShortcuts() {
+  window.addEventListener("keydown", async (e) => {
+    if (e.key === "Escape") {
+      if (!$("lightbox").classList.contains("hidden")) {
+        $("lightbox").classList.add("hidden");
+        return;
+      }
+      if (state.agentRunning) {
+        e.preventDefault();
+        await triggerEmergencyStop();
+      }
+    }
+  });
+}
+
+// ==================== OLLAMA CONNECTION & MODELS ====================
+async function refreshOllama(notify = false) {
+  const url = state.settings?.ollama_base_url || "http://127.0.0.1:11434/v1";
+  try {
+    const res = await invoke("check_ollama", { baseUrl: url });
+    state.ollama = res;
+    updateOllamaStatusUI(res);
+    populateModelSelects();
+    renderSettingsModelsTable();
+    if (notify) {
+      if (res.connected) {
+        showToast(`Đã kết nối Ollama (${res.models.length} model)`, "success");
+      } else {
+        showToast(res.error || "Không kết nối được Ollama", "error");
+      }
+    }
+  } catch (err) {
+    showToast("Lỗi kiểm tra Ollama: " + err, "error");
+  }
+}
+
+function updateOllamaStatusUI(res) {
+  const badge = $("ollama-badge");
+  const rail = $("ollama-pill-rail");
+  const settingsBox = $("settings-ollama-status");
+
+  if (res.connected) {
+    badge.className = "badge badge-online";
+    badge.textContent = `● Ollama Online (${res.models.length} model)`;
+    rail.className = "status-dot-btn online";
+    rail.title = `Ollama đang chạy tại ${res.base_url}`;
+    settingsBox.textContent = `✅ Đã kết nối thành công tới ${res.base_url} — tìm thấy ${res.models.length} model.`;
+    settingsBox.style.borderColor = "var(--success)";
+  } else {
+    badge.className = "badge badge-offline";
+    badge.textContent = "● Ollama Offline";
+    rail.className = "status-dot-btn offline";
+    rail.title = res.error || "Không kết nối được Ollama";
+    settingsBox.textContent = `❌ ${res.error || "Không kết nối được tới Ollama."}`;
+    settingsBox.style.borderColor = "var(--danger)";
+  }
+}
+
+function populateModelSelects() {
+  const defaultModel = state.settings?.default_model || "qwen3-vl:8b-instruct";
+  const models = [...(state.ollama.models || [])];
+  if (!models.some((m) => m.name === defaultModel)) {
+    models.unshift({
+      name: defaultModel,
+      size_gb: 0,
+      parameter_size: "",
+      quantization: "",
+      is_vision: defaultModel.toLowerCase().includes("vl"),
+    });
+  }
+
+  for (const selectId of ["chat-model-select", "agent-model-select"]) {
+    const sel = $(selectId);
+    const prev = sel.value;
+    sel.innerHTML = "";
+    for (const m of models) {
+      const opt = document.createElement("option");
+      opt.value = m.name;
+      const visionTag = m.is_vision ? "👁️ " : "";
+      const sizeTag = m.size_gb > 0 ? ` (${m.size_gb} GB)` : "";
+      opt.textContent = `${visionTag}${m.name}${sizeTag}`;
+      sel.appendChild(opt);
+    }
+    if (prev && models.some((m) => m.name === prev)) {
+      sel.value = prev;
+    } else if (selectId === "agent-model-select") {
+      const vision = models.find((m) => m.is_vision);
+      sel.value = vision ? vision.name : defaultModel;
+    } else {
+      sel.value = defaultModel;
+    }
+  }
+}
+
+// ==================== FOLDERS & CONVERSATIONS ====================
+async function loadFolders() {
+  state.folders = await invoke("list_folders");
+  renderFolderPills();
+}
+
+function renderFolderPills() {
+  const wrap = $("folder-pills");
+  wrap.innerHTML = "";
+  const allBtn = document.createElement("button");
+  allBtn.className = `folder-pill ${state.activeFolderId === "all" ? "active" : ""}`;
+  allBtn.textContent = "Tất cả";
+  allBtn.onclick = () => {
+    state.activeFolderId = "all";
+    renderFolderPills();
+    renderConversations();
+  };
+  wrap.appendChild(allBtn);
+
+  for (const f of state.folders) {
+    const btn = document.createElement("button");
+    btn.className = `folder-pill ${state.activeFolderId === f.id ? "active" : ""}`;
+    btn.textContent = f.name;
+    btn.onclick = () => {
+      state.activeFolderId = f.id;
+      renderFolderPills();
+      renderConversations();
+    };
+    wrap.appendChild(btn);
+  }
+}
+
+async function loadConversations() {
+  state.conversations = await invoke("list_conversations");
+  renderConversations();
+}
+
+function renderConversations() {
+  const list = $("conv-list");
+  const keyword = ($("conv-search").value || "").trim().toLowerCase();
+  list.innerHTML = "";
+
+  const filtered = state.conversations.filter((c) => {
+    if (state.activeFolderId !== "all" && c.folder_id !== state.activeFolderId) return false;
+    if (keyword && !c.title.toLowerCase().includes(keyword)) return false;
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    list.innerHTML = `<div class="muted-hint" style="padding:12px;text-align:center;">Chưa có cuộc trò chuyện nào.</div>`;
+    return;
+  }
+
+  for (const c of filtered) {
+    const row = document.createElement("div");
+    row.className = `conv-item ${c.id === state.activeConvId ? "active" : ""}`;
+    row.onclick = () => selectConversation(c.id);
+
+    const asst = state.assistants.find((a) => a.id === c.assistant_id);
+    const info = document.createElement("div");
+    info.className = "conv-item-info";
+    info.innerHTML = `
+      <div class="conv-item-title">${asst ? asst.icon + " " : "💬 "}${escapeHtmlSimple(c.title)}</div>
+      <div class="conv-item-meta">${escapeHtmlSimple(c.model || state.settings?.default_model || "")}</div>
+    `;
+
+    const delBtn = document.createElement("button");
+    delBtn.className = "conv-del-btn";
+    delBtn.textContent = "✕";
+    delBtn.title = "Xóa cuộc trò chuyện";
+    delBtn.onclick = async (e) => {
+      e.stopPropagation();
+      await invoke("delete_conversation", { id: c.id });
+      await loadConversations();
+      if (state.activeConvId === c.id) {
+        if (state.conversations.length > 0) {
+          await selectConversation(state.conversations[0].id);
+        } else {
+          await createNewConversation();
+        }
+      }
+    };
+
+    row.appendChild(info);
+    row.appendChild(delBtn);
+    list.appendChild(row);
+  }
+}
+
+async function createNewConversation(assistantId = null) {
+  const folderId = state.activeFolderId === "all" ? null : state.activeFolderId;
+  const model = $("chat-model-select").value || state.settings?.default_model || null;
+  const conv = await invoke("create_conversation", {
+    title: null,
+    folderId,
+    assistantId: assistantId || "general",
+    model,
+  });
+  await loadConversations();
+  await selectConversation(conv.id);
+}
+
+async function selectConversation(convId) {
+  state.activeConvId = convId;
+  const conv = state.conversations.find((c) => c.id === convId);
+  if (conv) {
+    $("chat-title-input").value = conv.title;
+    if (conv.assistant_id && $("chat-assistant-select").querySelector(`option[value="${conv.assistant_id}"]`)) {
+      $("chat-assistant-select").value = conv.assistant_id;
+    }
+    if (conv.model && $("chat-model-select").querySelector(`option[value="${conv.model}"]`)) {
+      $("chat-model-select").value = conv.model;
+    }
+  }
+  renderConversations();
+  await Promise.all([loadMessages(convId), loadAttachedDocs(convId)]);
+}
+
+// ==================== CHAT & DOCUMENTS ====================
+function bindChatEvents() {
+  $("btn-new-chat").addEventListener("click", () => createNewConversation());
+  $("conv-search").addEventListener("input", renderConversations);
+
+  $("btn-add-folder").addEventListener("click", async () => {
+    const name = window.prompt("Nhập tên thư mục mới:");
+    if (!name || !name.trim()) return;
+    try {
+      await invoke("create_folder", { name: name.trim() });
+      await loadFolders();
+      showToast(`Đã tạo thư mục "${name.trim()}"`, "success");
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+
+  $("chat-title-input").addEventListener("change", async () => {
+    if (!state.activeConvId) return;
+    const title = $("chat-title-input").value.trim() || "Cuộc trò chuyện mới";
+    await invoke("update_conversation", {
+      id: state.activeConvId,
+      title,
+      folderId: null,
+      assistantId: null,
+      model: null,
+    });
+    await loadConversations();
+  });
+
+  $("chat-assistant-select").addEventListener("change", async () => {
+    if (!state.activeConvId) return;
+    await invoke("update_conversation", {
+      id: state.activeConvId,
+      title: null,
+      folderId: null,
+      assistantId: $("chat-assistant-select").value,
+      model: null,
+    });
+    await loadConversations();
+  });
+
+  $("chat-model-select").addEventListener("change", async () => {
+    if (!state.activeConvId) return;
+    await invoke("update_conversation", {
+      id: state.activeConvId,
+      title: null,
+      folderId: null,
+      assistantId: null,
+      model: $("chat-model-select").value,
+    });
+    await loadConversations();
+  });
+
+  $("btn-refresh-models").addEventListener("click", () => refreshOllama(true));
+
+  $("btn-clear-chat").addEventListener("click", async () => {
+    if (!state.activeConvId) return;
+    if (!window.confirm("Xóa toàn bộ tin nhắn trong cuộc trò chuyện này?")) return;
+    await invoke("clear_messages", { conversationId: state.activeConvId });
+    await loadMessages(state.activeConvId);
+  });
+
+  $("btn-attach-doc").addEventListener("click", handleAttachDocs);
+  $("btn-attach-doc-2").addEventListener("click", handleAttachDocs);
+
+  $("btn-attach-image").addEventListener("click", () => $("hidden-image-input").click());
+  $("hidden-image-input").addEventListener("change", async (e) => {
+    for (const file of e.target.files || []) {
+      await addImageFile(file);
+    }
+    e.target.value = "";
+  });
+
+  // Paste images directly with Ctrl+V
+  $("chat-input").addEventListener("paste", async (e) => {
+    const items = e.clipboardData?.items || [];
+    for (const item of items) {
+      if (item.type.startsWith("image/")) {
+        e.preventDefault();
+        const file = item.getAsFile();
+        if (file) await addImageFile(file);
+      }
+    }
+  });
+
+  // Drag & drop images into chat area
+  const chatMain = document.querySelector(".chat-main");
+  chatMain.addEventListener("dragover", (e) => e.preventDefault());
+  chatMain.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    for (const file of e.dataTransfer?.files || []) {
+      if (file.type.startsWith("image/")) {
+        await addImageFile(file);
+      }
+    }
+  });
+
+  $("chat-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      handleSendChat();
+    }
+  });
+
+  $("btn-send-chat").addEventListener("click", handleSendChat);
+  $("btn-stop-chat").addEventListener("click", async () => {
+    await invoke("stop_chat_stream");
+  });
+}
+
+async function addImageFile(file) {
+  try {
+    const dataUrl = await resizeImageFileToJpeg(file, 1400);
+    state.pendingImages.push(dataUrl);
+    renderPendingImages();
+  } catch (err) {
+    showToast("Không đọc được ảnh: " + err, "error");
+  }
+}
+
+function resizeImageFileToJpeg(file, maxWidth) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = reject;
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = reject;
+      img.onload = () => {
+        let w = img.width;
+        let h = img.height;
+        if (w > maxWidth) {
+          h = Math.round((h * maxWidth) / w);
+          w = maxWidth;
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL("image/jpeg", 0.85));
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderPendingImages() {
+  const wrap = $("pending-images");
+  wrap.innerHTML = "";
+  state.pendingImages.forEach((src, idx) => {
+    const div = document.createElement("div");
+    div.className = "pending-img-item";
+    div.innerHTML = `<img src="${src}" /><button type="button" title="Gỡ ảnh">×</button>`;
+    div.querySelector("button").onclick = () => {
+      state.pendingImages.splice(idx, 1);
+      renderPendingImages();
+    };
+    wrap.appendChild(div);
+  });
+}
+
+async function handleAttachDocs() {
+  if (!state.activeConvId) return;
+  try {
+    const paths = await pickDocumentFiles();
+    if (!paths.length) return;
+    for (const path of paths) {
+      const doc = await invoke("attach_document_path", {
+        conversationId: state.activeConvId,
+        path,
+      });
+      showToast(`Đã đọc "${doc.file_name}" (${doc.char_count.toLocaleString()} ký tự, ${doc.chunk_count} đoạn)`, "success");
+    }
+    await loadAttachedDocs(state.activeConvId);
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+}
+
+async function loadAttachedDocs(convId) {
+  state.attachedDocs = await invoke("list_conversation_docs", { conversationId: convId });
+  const wrap = $("attached-docs-list");
+  wrap.innerHTML = "";
+  if (state.attachedDocs.length === 0) {
+    wrap.innerHTML = `<span class="muted-hint">Chưa có tài liệu (hỗ trợ PDF, DOCX, XLSX, CSV, TXT, Code)</span>`;
+    return;
+  }
+  for (const d of state.attachedDocs) {
+    const chip = document.createElement("span");
+    chip.className = "doc-chip";
+    const sizeK = d.char_count >= 1000 ? (d.char_count / 1000).toFixed(1) + "k" : String(d.char_count);
+    chip.innerHTML = `📄 ${escapeHtmlSimple(d.file_name)} <span class="muted-hint">(${sizeK} kt)</span> <button title="Gỡ tài liệu">×</button>`;
+    chip.querySelector("button").onclick = async () => {
+      await invoke("delete_conversation_doc", { docId: d.id });
+      await loadAttachedDocs(convId);
+    };
+    wrap.appendChild(chip);
+  }
+}
+
+async function loadMessages(convId) {
+  state.messages = await invoke("list_messages", { conversationId: convId });
+  renderMessages();
+}
+
+function renderMessages() {
+  const feed = $("chat-messages");
+  feed.innerHTML = "";
+
+  if (state.messages.length === 0 && !state.isStreaming) {
+    feed.innerHTML = `
+      <div class="welcome-screen">
+        <h1>AI Local Studio</h1>
+        <p class="muted-hint">Không gian làm việc Local AI hoàn toàn riêng tư trên máy bạn — kết hợp sức mạnh <b>Cherry Studio</b> (Chat &amp; Tài liệu) và <b>PC GUI Agent</b> (OpenClaw / UI-TARS).</p>
+        <div class="welcome-cards">
+          <div class="starter-card" data-prompt="Tóm tắt các ý chính và những điểm cần lưu ý nhất trong tài liệu tôi vừa đính kèm.">
+            <strong>📄 Phân tích PDF / Word / Excel</strong>
+            <span>Đính kèm hợp đồng, báo cáo, bảng tính rồi hỏi đáp trực tiếp</span>
+          </div>
+          <div class="starter-card" data-prompt="Dịch đoạn văn bản sau sang tiếng Việt tự nhiên, giữ đúng ngữ cảnh:\n\n">
+            <strong>🌐 Dịch thuật tự nhiên</strong>
+            <span>Dịch Anh / Trung / Nhật / Hàn sang tiếng Việt không giới hạn API</span>
+          </div>
+          <div class="starter-card" data-prompt="Hãy đọc toàn bộ chữ và số liệu trong ảnh này, trình bày gọn gàng dạng bảng.">
+            <strong>👁️ Đọc ảnh &amp; OCR (Ctrl+V)</strong>
+            <span>Dán ảnh chụp màn hình hoặc hóa đơn để Qwen3-VL đọc ngay</span>
+          </div>
+          <div class="starter-card" data-view-jump="agent">
+            <strong>🖥️ Chuyển sang PC GUI Agent</strong>
+            <span>Cho Qwen3-VL nhìn màn hình và tự thao tác PC (có hỏi từng bước)</span>
+          </div>
+        </div>
+      </div>
+    `;
+    feed.querySelectorAll(".starter-card").forEach((card) => {
+      card.onclick = () => {
+        if (card.dataset.viewJump) {
+          switchView(card.dataset.viewJump);
+        } else if (card.dataset.prompt) {
+          $("chat-input").value = card.dataset.prompt;
+          $("chat-input").focus();
+        }
+      };
+    });
+    return;
+  }
+
+  for (const m of state.messages) {
+    feed.appendChild(createMessageNode(m.role, m.content, m.images || [], m.doc_names || []));
+  }
+  bindCopyButtons(feed);
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function createMessageNode(role, content, images = [], docNames = [], isStreaming = false) {
+  const row = document.createElement("div");
+  row.className = `msg-row ${role}`;
+  if (isStreaming) row.id = "streaming-msg-row";
+
+  const avatar = document.createElement("div");
+  avatar.className = "msg-avatar";
+  avatar.textContent = role === "user" ? "🧑" : "🤖";
+
+  const bubble = document.createElement("div");
+  bubble.className = "msg-bubble";
+
+  if (docNames.length > 0) {
+    const tags = document.createElement("div");
+    tags.className = "msg-doc-tags";
+    for (const dn of docNames) {
+      const sp = document.createElement("span");
+      sp.className = "msg-doc-tag";
+      sp.textContent = "📄 " + dn;
+      tags.appendChild(sp);
+    }
+    bubble.appendChild(tags);
+  }
+
+  if (images.length > 0) {
+    const imgs = document.createElement("div");
+    imgs.className = "msg-images";
+    for (const src of images) {
+      const img = document.createElement("img");
+      img.src = src;
+      img.onclick = () => {
+        $("lightbox-img").src = src;
+        $("lightbox").classList.remove("hidden");
+      };
+      imgs.appendChild(img);
+    }
+    bubble.appendChild(imgs);
+  }
+
+  const md = document.createElement("div");
+  md.className = "md-content";
+  md.innerHTML = isStreaming && !content ? "<span class='muted-hint'>Đang suy nghĩ...</span>" : renderMarkdown(content);
+  bubble.appendChild(md);
+
+  row.appendChild(avatar);
+  row.appendChild(bubble);
+  return row;
+}
+
+function updateStreamingBubble(text) {
+  let row = $("streaming-msg-row");
+  const feed = $("chat-messages");
+  if (!row) {
+    row = createMessageNode("assistant", text, [], [], true);
+    feed.appendChild(row);
+  } else {
+    const md = row.querySelector(".md-content");
+    md.innerHTML = renderMarkdown(text);
+    bindCopyButtons(md);
+  }
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function setStreamingUI(streaming) {
+  state.isStreaming = streaming;
+  $("btn-send-chat").classList.toggle("hidden", streaming);
+  $("btn-stop-chat").classList.toggle("hidden", !streaming);
+  $("chat-input").disabled = streaming;
+}
+
+async function handleSendChat() {
+  if (state.isStreaming || !state.activeConvId) return;
+  const input = $("chat-input");
+  const text = input.value.trim();
+  const images = [...state.pendingImages];
+  if (!text && images.length === 0) return;
+
+  input.value = "";
+  state.pendingImages = [];
+  renderPendingImages();
+
+  // Optimistically show user message + streaming placeholder
+  const docNames = state.attachedDocs.map((d) => d.file_name);
+  if (state.messages.length === 0) {
+    $("chat-messages").innerHTML = "";
+  }
+  const feed = $("chat-messages");
+  feed.appendChild(createMessageNode("user", text, images, docNames));
+  state.streamingText = "";
+  setStreamingUI(true);
+  feed.appendChild(createMessageNode("assistant", "", [], [], true));
+  feed.scrollTop = feed.scrollHeight;
+
+  try {
+    await invoke("send_chat_message", {
+      conversationId: state.activeConvId,
+      content: text,
+      images,
+      model: $("chat-model-select").value || null,
+      assistantId: $("chat-assistant-select").value || null,
+    });
+  } catch (err) {
+    setStreamingUI(false);
+    showToast(String(err), "error");
+    await loadMessages(state.activeConvId);
+  }
+}
+
+// ==================== PC GUI AGENT ====================
+async function loadMonitors() {
+  try {
+    state.monitors = await invoke("list_monitors");
+    const sel = $("agent-monitor-select");
+    sel.innerHTML = "";
+    state.monitors.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = String(m.index);
+      opt.textContent = `${m.is_primary ? "⭐ " : ""}#${m.index + 1} ${m.name} (${m.width}×${m.height})`;
+      sel.appendChild(opt);
+    });
+  } catch (err) {
+    const sel = $("agent-monitor-select");
+    sel.innerHTML = `<option value="0">Màn hình chính (#1)</option>`;
+  }
+}
+
+function bindAgentEvents() {
+  $("mode-confirm-btn").addEventListener("click", () => setAgentMode("confirm"));
+  $("mode-auto-btn").addEventListener("click", () => setAgentMode("auto"));
+
+  document.querySelectorAll(".chip-btn[data-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("agent-goal-input").value = btn.dataset.preset;
+      $("agent-goal-input").focus();
+    });
+  });
+
+  $("btn-test-capture").addEventListener("click", async () => {
+    try {
+      const idx = Number($("agent-monitor-select").value || 0);
+      const cap = await invoke("capture_screen_preview", { monitorIndex: idx });
+      displayAgentScreenshot(cap.jpeg_base64, null, null, null, null);
+      showToast(`Đã chụp màn hình #${cap.monitor_index + 1} (${cap.orig_width}×${cap.orig_height})`, "success");
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+
+  $("btn-agent-start").addEventListener("click", async () => {
+    const goal = $("agent-goal-input").value.trim();
+    if (!goal) {
+      showToast("Hãy nhập mục tiêu bạn muốn PC Agent thực hiện.", "error");
+      return;
+    }
+    state.agentLogs = [];
+    renderAgentLogs();
+    setAgentRunningUI(true);
+    try {
+      await invoke("start_pc_agent", {
+        goal,
+        mode: state.agentMode,
+        model: $("agent-model-select").value || null,
+        monitorIndex: Number($("agent-monitor-select").value || 0),
+        allowShell: $("agent-allow-shell").checked,
+        maxSteps: Number($("agent-max-steps").value || 15),
+        stepDelayMs: Number($("agent-delay-ms").value || 900),
+      });
+    } catch (err) {
+      setAgentRunningUI(false);
+      showToast(String(err), "error");
+    }
+  });
+
+  $("btn-agent-stop").addEventListener("click", triggerEmergencyStop);
+
+  $("btn-approve-step").addEventListener("click", () => sendAgentDecision("approve"));
+  $("btn-skip-step").addEventListener("click", () => sendAgentDecision("skip"));
+  $("btn-reject-stop").addEventListener("click", () => sendAgentDecision("stop"));
+
+  $("btn-clear-agent-log").addEventListener("click", () => {
+    state.agentLogs = [];
+    renderAgentLogs();
+  });
+}
+
+function setAgentMode(mode) {
+  state.agentMode = mode;
+  $("mode-confirm-btn").classList.toggle("active", mode === "confirm");
+  $("mode-auto-btn").classList.toggle("active", mode === "auto");
+}
+
+function setAgentRunningUI(running) {
+  state.agentRunning = running;
+  $("btn-agent-start").disabled = running;
+  $("btn-agent-stop").disabled = !running;
+}
+
+async function triggerEmergencyStop() {
+  try {
+    await invoke("stop_pc_agent");
+    $("agent-approval-card").classList.add("hidden");
+    showToast("🛑 Đã gửi lệnh DỪNG KHẨN CẤP tới PC Agent!", "error");
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+}
+
+async function sendAgentDecision(decision) {
+  try {
+    await invoke("approve_agent_step", { decision });
+    $("agent-approval-card").classList.add("hidden");
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+}
+
+function showPendingApproval(stepEvt) {
+  const card = $("agent-approval-card");
+  card.classList.remove("hidden");
+  $("approval-action").textContent = `Bước ${stepEvt.step}: ${stepEvt.action_label}`;
+  $("approval-thought").textContent = `💭 Lý do AI: ${stepEvt.thought}`;
+  $("approval-coords").textContent =
+    stepEvt.screen_x != null && stepEvt.screen_y != null
+      ? `Tọa độ màn hình: (${stepEvt.screen_x}, ${stepEvt.screen_y})`
+      : "";
+
+  if (stepEvt.screenshot_b64) {
+    displayAgentScreenshot(stepEvt.screenshot_b64, stepEvt.x_pct, stepEvt.y_pct, stepEvt.screen_x, stepEvt.screen_y);
+  }
+}
+
+function displayAgentScreenshot(b64, xPct, yPct, screenX, screenY) {
+  $("screen-placeholder").classList.add("hidden");
+  const wrap = $("screen-canvas-wrap");
+  wrap.classList.remove("hidden");
+  $("agent-screen-img").src = `data:image/jpeg;base64,${b64}`;
+
+  const ch = $("agent-crosshair");
+  if (xPct != null && yPct != null) {
+    ch.classList.remove("hidden");
+    ch.style.left = `${xPct}%`;
+    ch.style.top = `${yPct}%`;
+    $("crosshair-label").textContent =
+      screenX != null && screenY != null ? `(${screenX}, ${screenY})` : `${xPct}%, ${yPct}%`;
+  } else {
+    ch.classList.add("hidden");
+  }
+}
+
+function renderAgentLogs() {
+  const list = $("agent-log-list");
+  list.innerHTML = "";
+  if (state.agentLogs.length === 0) {
+    list.innerHTML = `<div class="muted-hint empty-log">Chưa có bước nào được ghi lại.</div>`;
+    return;
+  }
+
+  const statusMap = {
+    executed: "✅ Đã chạy",
+    skipped: "⏭️ Bỏ qua",
+    done: "🎉 Hoàn thành",
+    error: "❌ Lỗi",
+    stopped: "🛑 Đã dừng",
+    pending: "⏳ Chờ duyệt",
+  };
+
+  for (const item of state.agentLogs) {
+    const card = document.createElement("div");
+    card.className = "step-card";
+    card.innerHTML = `
+      <div class="step-card-head">
+        <strong>Bước #${item.step}</strong>
+        <span class="badge">${statusMap[item.status] || item.status}</span>
+      </div>
+      <div class="step-card-action">${escapeHtmlSimple(item.action_label)}</div>
+      <div class="step-card-thought">${escapeHtmlSimple(item.thought)}</div>
+      <div class="step-card-detail">${escapeHtmlSimple(item.detail)}</div>
+    `;
+    card.onclick = () => {
+      if (item.screenshot_b64) {
+        displayAgentScreenshot(item.screenshot_b64, item.x_pct, item.y_pct, item.screen_x, item.screen_y);
+      }
+    };
+    list.appendChild(card);
+  }
+}
+
+// ==================== ASSISTANTS ====================
+async function loadAssistants() {
+  state.assistants = await invoke("list_assistants");
+  renderAssistantSelect();
+  renderAssistantsGrid();
+}
+
+function renderAssistantSelect() {
+  const sel = $("chat-assistant-select");
+  const prev = sel.value;
+  sel.innerHTML = "";
+  for (const a of state.assistants) {
+    const opt = document.createElement("option");
+    opt.value = a.id;
+    opt.textContent = `${a.icon} ${a.name}`;
+    sel.appendChild(opt);
+  }
+  if (prev && state.assistants.some((a) => a.id === prev)) {
+    sel.value = prev;
+  }
+}
+
+function renderAssistantsGrid() {
+  const grid = $("assistants-grid");
+  grid.innerHTML = "";
+  for (const a of state.assistants) {
+    const card = document.createElement("div");
+    card.className = "assistant-card";
+    card.innerHTML = `
+      <div class="assistant-card-head">
+        <div class="assistant-icon">${escapeHtmlSimple(a.icon)}</div>
+        <div>
+          <strong>${escapeHtmlSimple(a.name)}</strong>
+          <div class="muted-hint">${a.temperature != null ? `Temp: ${a.temperature}` : "Temp mặc định"}</div>
+        </div>
+      </div>
+      <div class="muted-hint">${escapeHtmlSimple(a.description)}</div>
+      <div class="assistant-card-actions">
+        <button class="btn btn-primary btn-sm btn-use">💬 Dùng ngay</button>
+        <button class="btn btn-secondary btn-sm btn-edit">✏️ Sửa</button>
+        <button class="btn btn-ghost btn-sm btn-del">🗑️</button>
+      </div>
+    `;
+
+    card.querySelector(".btn-use").onclick = async () => {
+      await createNewConversation(a.id);
+      switchView("chat");
+    };
+    card.querySelector(".btn-edit").onclick = () => openAssistantEditor(a);
+    card.querySelector(".btn-del").onclick = async () => {
+      if (!window.confirm(`Xóa trợ lý "${a.name}"?`)) return;
+      await invoke("delete_assistant", { id: a.id });
+      await loadAssistants();
+    };
+    grid.appendChild(card);
+  }
+}
+
+function openAssistantEditor(a = null) {
+  $("assistant-editor").classList.remove("hidden");
+  $("assistant-editor-title").textContent = a ? `Chỉnh sửa trợ lý: ${a.name}` : "Tạo trợ lý mới";
+  $("asst-id").value = a?.id || "";
+  $("asst-icon").value = a?.icon || "🤖";
+  $("asst-name").value = a?.name || "";
+  $("asst-desc").value = a?.description || "";
+  $("asst-temp").value = a?.temperature != null ? String(a.temperature) : "";
+  $("asst-prompt").value = a?.system_prompt || "";
+  $("assistant-editor").scrollIntoView({ behavior: "smooth" });
+}
+
+function bindAssistantEvents() {
+  $("btn-new-assistant").addEventListener("click", () => openAssistantEditor(null));
+  $("btn-cancel-assistant").addEventListener("click", () => $("assistant-editor").classList.add("hidden"));
+
+  $("btn-save-assistant").addEventListener("click", async () => {
+    const tempStr = $("asst-temp").value.trim();
+    const temperature = tempStr === "" ? null : Number(tempStr);
+    try {
+      await invoke("save_assistant", {
+        id: $("asst-id").value || null,
+        name: $("asst-name").value,
+        icon: $("asst-icon").value,
+        description: $("asst-desc").value,
+        systemPrompt: $("asst-prompt").value,
+        temperature,
+      });
+      $("assistant-editor").classList.add("hidden");
+      await loadAssistants();
+      showToast("Đã lưu trợ lý thành công!", "success");
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+}
+
+// ==================== SETTINGS ====================
+function applySettingsToUI() {
+  const s = state.settings;
+  if (!s) return;
+  $("set-ollama-url").value = s.ollama_base_url;
+  $("set-default-model").value = s.default_model;
+  $("set-temperature").value = String(s.temperature);
+  $("set-timeout").value = String(s.request_timeout_secs);
+  $("set-max-chunks").value = String(s.max_doc_chunks);
+  $("set-chunk-size").value = String(s.chunk_size_chars);
+  $("set-agent-mode").value = s.agent_mode;
+  $("set-agent-max-steps").value = String(s.agent_max_steps);
+  $("set-agent-delay").value = String(s.agent_step_delay_ms);
+  $("set-agent-img-width").value = String(s.agent_max_image_width);
+  $("set-agent-allow-shell").checked = Boolean(s.agent_allow_shell);
+
+  // Sync PC Agent view controls
+  setAgentMode(s.agent_mode);
+  $("agent-max-steps").value = String(s.agent_max_steps);
+  $("agent-delay-ms").value = String(s.agent_step_delay_ms);
+  $("agent-allow-shell").checked = Boolean(s.agent_allow_shell);
+}
+
+function renderSettingsModelsTable() {
+  const tbody = $("settings-models-tbody");
+  tbody.innerHTML = "";
+  const models = state.ollama.models || [];
+  if (models.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted-hint">Không tìm thấy model nào trong Ollama. Hãy chạy <code>ollama pull qwen3-vl:8b-instruct</code>.</td></tr>`;
+    return;
+  }
+  for (const m of models) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td><code>${escapeHtmlSimple(m.name)}</code></td>
+      <td>${m.is_vision ? '<span class="badge badge-cyan">👁️ Vision + PC Agent</span>' : '<span class="badge">💬 Text</span>'}</td>
+      <td>${escapeHtmlSimple([m.parameter_size, m.quantization].filter(Boolean).join(" · ") || "—")}</td>
+      <td>${m.size_gb > 0 ? m.size_gb + " GB" : "—"}</td>
+      <td><button class="btn btn-secondary btn-sm">Đặt mặc định</button></td>
+    `;
+    tr.querySelector("button").onclick = () => {
+      $("set-default-model").value = m.name;
+      showToast(`Đã chọn "${m.name}" — nhớ bấm Lưu cài đặt`, "info");
+    };
+    tbody.appendChild(tr);
+  }
+}
+
+function bindSettingsEvents() {
+  $("btn-test-ollama").addEventListener("click", async () => {
+    state.settings.ollama_base_url = $("set-ollama-url").value.trim() || "http://127.0.0.1:11434/v1";
+    await refreshOllama(true);
+  });
+
+  $("btn-save-settings").addEventListener("click", async () => {
+    const updated = {
+      ollama_base_url: $("set-ollama-url").value.trim() || "http://127.0.0.1:11434/v1",
+      default_model: $("set-default-model").value.trim() || "qwen3-vl:8b-instruct",
+      temperature: Number($("set-temperature").value || 0.3),
+      request_timeout_secs: Number($("set-timeout").value || 180),
+      max_doc_chunks: Number($("set-max-chunks").value || 6),
+      chunk_size_chars: Number($("set-chunk-size").value || 1600),
+      agent_mode: $("set-agent-mode").value || "confirm",
+      agent_max_steps: Number($("set-agent-max-steps").value || 15),
+      agent_step_delay_ms: Number($("set-agent-delay").value || 900),
+      agent_allow_shell: $("set-agent-allow-shell").checked,
+      agent_max_image_width: Number($("set-agent-img-width").value || 1280),
+    };
+    try {
+      await invoke("save_settings", { settings: updated });
+      state.settings = updated;
+      applySettingsToUI();
+      await refreshOllama(false);
+      showToast("Đã lưu cài đặt thành công!", "success");
+    } catch (err) {
+      showToast("Lỗi lưu cài đặt: " + err, "error");
+    }
+  });
+}
+
+function escapeHtmlSimple(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+window.addEventListener("DOMContentLoaded", init);

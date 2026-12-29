@@ -1,0 +1,14 @@
+# Rust / Tauri build artifacts
+/src-tauri/target/
+/target/
+
+# Node / Web
+node_modules/
+dist/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
