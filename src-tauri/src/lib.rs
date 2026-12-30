@@ -1,11 +1,13 @@
 pub mod db;
 pub mod docs;
+pub mod gpu;
 pub mod llm;
 pub mod pc_agent;
 pub mod updater;
 
 use db::{AppSettings, Assistant, AttachedDoc, ChatMessage, Conversation, Database, Folder};
 use docs::{build_document_context, parse_document_file};
+use gpu::{get_vram_stats, unload_all_ollama_models, GpuVramStats};
 use llm::{check_ollama_status, stream_chat_completion, LlmInputMessage, OllamaStatus};
 use pc_agent::{
     capture_monitor, describe_action, execute_planned_action, list_monitors as get_monitors,
@@ -802,6 +804,60 @@ async fn download_and_install_update(
     Ok(())
 }
 
+// ---------------- GPU VRAM & Custom Titlebar ----------------
+
+#[tauri::command]
+async fn get_gpu_vram(state: State<'_, AppState>) -> Result<GpuVramStats, String> {
+    let base_url = state
+        .db
+        .get_settings()
+        .map(|s| s.ollama_base_url)
+        .unwrap_or_else(|_| "http://127.0.0.1:11434/v1".to_string());
+    Ok(get_vram_stats(&base_url).await)
+}
+
+#[tauri::command]
+async fn unload_ollama_vram(state: State<'_, AppState>) -> Result<usize, String> {
+    let base_url = state
+        .db
+        .get_settings()
+        .map(|s| s.ollama_base_url)
+        .unwrap_or_else(|_| "http://127.0.0.1:11434/v1".to_string());
+    unload_all_ollama_models(&base_url).await
+}
+
+#[tauri::command]
+fn window_control(app: AppHandle, action: String) -> Result<bool, String> {
+    let win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Không tìm thấy cửa sổ chính".to_string())?;
+    match action.as_str() {
+        "minimize" => {
+            win.minimize().map_err(|e| e.to_string())?;
+            Ok(false)
+        }
+        "toggle_maximize" => {
+            let is_max = win.is_maximized().unwrap_or(false);
+            if is_max {
+                win.unmaximize().map_err(|e| e.to_string())?;
+                Ok(false)
+            } else {
+                win.maximize().map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+        }
+        "close" => {
+            win.close().map_err(|e| e.to_string())?;
+            Ok(false)
+        }
+        "start_dragging" => {
+            win.start_dragging().map_err(|e| e.to_string())?;
+            Ok(false)
+        }
+        _ => Err(format!("Hành động cửa sổ không hợp lệ: {action}")),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -851,7 +907,10 @@ pub fn run() {
             stop_pc_agent,
             get_app_info,
             check_app_updates,
-            download_and_install_update
+            download_and_install_update,
+            get_gpu_vram,
+            unload_ollama_vram,
+            window_control
         ])
         .run(tauri::generate_context!())
         .expect("error while running AI Local Studio");

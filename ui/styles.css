@@ -66,11 +66,199 @@ html, body {
   font-size: 12.5px;
 }
 
+/* ==================== WINDOW FRAME & TOP TITLEBAR ==================== */
+.window-frame {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  border: 1px solid #1e293b;
+}
+
+.titlebar {
+  height: 38px;
+  background: #080c13;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-left: 12px;
+  flex-shrink: 0;
+  user-select: none;
+  z-index: 50;
+}
+
+.titlebar-drag {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  cursor: default;
+}
+
+.titlebar-emblem {
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  background: linear-gradient(135deg, #4f46e5, #22d3ee);
+  box-shadow: 0 0 8px rgba(99, 102, 241, 0.55);
+  flex-shrink: 0;
+}
+
+.titlebar-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #dbe4f3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.titlebar-ver {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(99, 102, 241, 0.18);
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  color: #a5b4fc;
+  font-family: var(--font-mono);
+  flex-shrink: 0;
+}
+
+.titlebar-telemetry {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.vram-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 25px;
+  padding: 0 10px;
+  border-radius: 99px;
+  background: #111827;
+  border: 1px solid var(--border-strong);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.vram-icon {
+  font-size: 13px;
+  line-height: 1;
+}
+
+.vram-gpu {
+  color: #67e8f9;
+  font-weight: 600;
+  font-size: 11.5px;
+}
+
+.vram-text {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: #e6edf7;
+  font-weight: 600;
+}
+
+.vram-bar-track {
+  width: 56px;
+  height: 6px;
+  border-radius: 99px;
+  background: #060910;
+  border: 1px solid #263248;
+  overflow: hidden;
+}
+
+.vram-bar-fill {
+  height: 100%;
+  background: var(--success);
+  border-radius: 99px;
+  transition: width 0.35s ease, background 0.35s ease;
+}
+
+.vram-bar-fill.warn {
+  background: var(--warning);
+}
+
+.vram-bar-fill.crit {
+  background: var(--danger);
+}
+
+.vram-pct {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  min-width: 30px;
+  text-align: right;
+}
+
+.titlebar-unload-btn {
+  height: 25px;
+  padding: 0 9px;
+  border-radius: 99px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.titlebar-unload-btn:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.28);
+  color: #fff;
+}
+
+.titlebar-unload-btn:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.titlebar-win-btns {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  flex-shrink: 0;
+}
+
+.win-btn {
+  width: 44px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: #93a3bd;
+  font-size: 13px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.win-btn:hover {
+  background: #1e293b;
+  color: #fff;
+}
+
+.win-btn-close:hover {
+  background: #dc2626;
+  color: #fff;
+}
+
 /* ==================== APP SHELL ==================== */
 .app-shell {
   display: flex;
-  width: 100vw;
-  height: 100vh;
+  width: 100%;
+  flex: 1;
+  min-height: 0;
 }
 
 .nav-rail {

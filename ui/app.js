@@ -20,9 +20,10 @@ const state = {
   agentRunning: false,
   agentLogs: [],
   // Auto-Updater
-  appInfo: { version: "0.3.0", install_mode: "portable" },
+  appInfo: { version: "0.3.1", install_mode: "portable" },
   pendingUpdate: null,
   isUpdating: false,
+  vramTimer: null,
 };
 
 // ==================== DOM SHORTCUTS ====================
@@ -30,6 +31,7 @@ const $ = (id) => document.getElementById(id);
 
 // ==================== BOOTSTRAP ====================
 async function init() {
+  bindTitlebarEvents();
   bindNavigation();
   bindChatEvents();
   bindAgentEvents();
@@ -54,6 +56,8 @@ async function init() {
     refreshOllama(false),
     loadMonitors(),
   ]);
+
+  startVramMonitor();
 
   if (state.conversations.length === 0) {
     await createNewConversation();
@@ -1085,6 +1089,9 @@ async function loadAppInfo() {
     const info = await invoke("get_app_info");
     state.appInfo = info;
     $("app-version-badge").textContent = `v${info.version}`;
+    if ($("titlebar-version")) {
+      $("titlebar-version").textContent = `v${info.version}`;
+    }
     const modeLabel =
       info.install_mode === "nsis"
         ? "Bộ cài Windows (NSIS)"
@@ -1094,6 +1101,130 @@ async function loadAppInfo() {
     $("app-install-mode-badge").textContent = modeLabel;
   } catch {
     // Ignore on non-Tauri preview
+  }
+}
+
+// ==================== TOP TITLEBAR & LIVE GPU VRAM ====================
+function bindTitlebarEvents() {
+  const dragEl = $("titlebar-drag");
+  if (dragEl) {
+    dragEl.addEventListener("mousedown", (e) => {
+      if (e.buttons === 1 && e.detail === 1) {
+        invoke("window_control", { action: "start_dragging" }).catch(() => {});
+      }
+    });
+    dragEl.addEventListener("dblclick", () => {
+      invoke("window_control", { action: "toggle_maximize" }).catch(() => {});
+    });
+  }
+
+  $("btn-win-min")?.addEventListener("click", () => {
+    invoke("window_control", { action: "minimize" }).catch(() => {});
+  });
+  $("btn-win-max")?.addEventListener("click", async () => {
+    try {
+      const maximized = await invoke("window_control", { action: "toggle_maximize" });
+      $("btn-win-max").textContent = maximized ? "❐" : "▢";
+    } catch {}
+  });
+  $("btn-win-close")?.addEventListener("click", () => {
+    invoke("window_control", { action: "close" }).catch(() => {});
+  });
+
+  $("btn-unload-vram")?.addEventListener("click", async () => {
+    const btn = $("btn-unload-vram");
+    btn.disabled = true;
+    const prev = btn.textContent;
+    btn.textContent = "Đang xả...";
+    try {
+      const count = await invoke("unload_ollama_vram");
+      if (count > 0) {
+        showToast(`🧹 Đã xả ${count} model khỏi VRAM (sẵn sàng chơi game!)`, "success");
+      } else {
+        showToast("Hiện không có model Ollama nào đang chiếm VRAM.", "info");
+      }
+      await refreshGpuVram();
+    } catch (err) {
+      showToast("Lỗi xả VRAM: " + err, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  });
+}
+
+function startVramMonitor() {
+  if (state.vramTimer) clearInterval(state.vramTimer);
+  void refreshGpuVram();
+  state.vramTimer = setInterval(() => {
+    if (!document.hidden) void refreshGpuVram();
+  }, 3000);
+}
+
+async function refreshGpuVram() {
+  try {
+    const stats = await invoke("get_gpu_vram");
+    renderVramStats(stats);
+  } catch {
+    // Ignore silently if unavailable
+  }
+}
+
+function renderVramStats(s) {
+  const pill = $("vram-pill");
+  const gpuNameEl = $("vram-gpu-name");
+  const textEl = $("vram-text");
+  const fillEl = $("vram-bar-fill");
+  const pctEl = $("vram-pct");
+  const unloadBtn = $("btn-unload-vram");
+  if (!pill) return;
+
+  const hasLoadedModels = Array.isArray(s.loaded_models) && s.loaded_models.length > 0;
+  unloadBtn?.classList.toggle("hidden", !hasLoadedModels);
+
+  if (!s.available) {
+    gpuNameEl.textContent = "GPU";
+    textEl.textContent = "VRAM: N/A";
+    fillEl.style.width = "0%";
+    fillEl.className = "vram-bar-fill";
+    pctEl.textContent = "--%";
+    pill.title = "Không phát hiện nvidia-smi hoặc model Ollama đang chạy trên GPU.";
+    return;
+  }
+
+  gpuNameEl.textContent = s.gpu_name || "GPU";
+
+  if (s.total_mb > 0) {
+    const usedGb = Number(s.used_gb || 0).toFixed(1);
+    const totalGb = Number(s.total_gb || 0).toFixed(1);
+    const pct = Math.max(0, Math.min(100, Number(s.percent || 0)));
+    textEl.textContent = `VRAM ${usedGb} / ${totalGb} GB`;
+    pctEl.textContent = `${Math.round(pct)}%`;
+    fillEl.style.width = `${pct}%`;
+    fillEl.className = `vram-bar-fill${pct >= 88 ? " crit" : pct >= 70 ? " warn" : ""}`;
+
+    const lines = [
+      `GPU: ${s.gpu_name}`,
+      `VRAM: ${s.used_mb} / ${s.total_mb} MB (${usedGb} / ${totalGb} GB · ${pct.toFixed(1)}%)`,
+    ];
+    if (s.gpu_util != null) lines.push(`Tải GPU: ${s.gpu_util}%`);
+    if (s.temp_c != null) lines.push(`Nhiệt độ: ${s.temp_c}°C`);
+    if (hasLoadedModels) {
+      const mList = s.loaded_models
+        .map((m) => `${m.name} (${(m.vram_mb / 1024).toFixed(1)} GB)`)
+        .join(", ");
+      lines.push(`Ollama đang nạp: ${mList}`);
+    } else {
+      lines.push("Ollama: Chưa nạp model nào lên VRAM");
+    }
+    pill.title = lines.join("\n");
+  } else {
+    const usedGb = Number(s.used_gb || 0).toFixed(1);
+    textEl.textContent = `Ollama VRAM: ${usedGb} GB`;
+    pctEl.textContent = "";
+    fillEl.style.width = "100%";
+    fillEl.className = "vram-bar-fill";
+    pill.title = `Ollama đang dùng ${s.used_mb} MB VRAM`;
   }
 }
 

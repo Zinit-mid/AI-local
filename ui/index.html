@@ -7,10 +7,41 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div id="app" class="app-shell">
+  <div class="window-frame">
+    <!-- Custom Top Titlebar with Live VRAM Monitor -->
+    <header id="titlebar" class="titlebar">
+      <div id="titlebar-drag" class="titlebar-drag" data-tauri-drag-region>
+        <span class="titlebar-emblem"></span>
+        <span class="titlebar-title">AI Local Studio — Cherry Studio + PC Agent</span>
+        <span id="titlebar-version" class="titlebar-ver">v0.3.1</span>
+      </div>
+
+      <div class="titlebar-telemetry">
+        <div id="vram-pill" class="vram-pill" title="Đang đọc thông số GPU VRAM...">
+          <span class="vram-icon">🎮</span>
+          <span id="vram-gpu-name" class="vram-gpu">GPU</span>
+          <span id="vram-text" class="vram-text">VRAM: -- / -- GB</span>
+          <div class="vram-bar-track">
+            <div id="vram-bar-fill" class="vram-bar-fill" style="width:0%"></div>
+          </div>
+          <span id="vram-pct" class="vram-pct">--%</span>
+        </div>
+        <button id="btn-unload-vram" class="titlebar-unload-btn hidden" title="Giải phóng ngay toàn bộ VRAM đang nạp model Ollama (để chơi game hoặc chạy tác vụ khác)">
+          🧹 Xả VRAM
+        </button>
+      </div>
+
+      <div class="titlebar-win-btns">
+        <button id="btn-win-min" class="win-btn" title="Thu nhỏ" aria-label="Thu nhỏ">─</button>
+        <button id="btn-win-max" class="win-btn" title="Phóng to / Khôi phục" aria-label="Phóng to">▢</button>
+        <button id="btn-win-close" class="win-btn win-btn-close" title="Đóng ứng dụng" aria-label="Đóng">✕</button>
+      </div>
+    </header>
+
+    <div id="app" class="app-shell">
     <!-- Left Icon Rail -->
     <aside class="nav-rail">
-      <div class="brand-logo" title="AI Local Studio v0.3.0">
+      <div class="brand-logo" title="AI Local Studio v0.3.1">
         <span class="brand-dot"></span>
       </div>
 
@@ -393,7 +424,7 @@
               <div class="card-head-row">
                 <h3>🚀 Tự động cập nhật ứng dụng</h3>
                 <div class="update-version-badges">
-                  <span id="app-version-badge" class="badge badge-cyan">v0.3.0</span>
+                  <span id="app-version-badge" class="badge badge-cyan">v0.3.1</span>
                   <span id="app-install-mode-badge" class="badge">Windows</span>
                 </div>
               </div>
@@ -434,6 +465,7 @@
         </div>
       </section>
     </main>
+    </div>
   </div>
 
   <!-- Image Lightbox Modal -->
