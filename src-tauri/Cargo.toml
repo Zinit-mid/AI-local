@@ -1,6 +1,6 @@
 [package]
 name = "ai-local-studio"
-version = "0.3.1"
+version = "0.4.0"
 description = "AI Local Studio - Local AI Workspace (Cherry Studio + PC GUI Agent) powered by Rust & Tauri"
 authors = ["Zinit-mid"]
 edition = "2021"
@@ -23,6 +23,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 futures-util = "0.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 base64 = "0.22"
+whisper-rs = "0.14"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "vorbis", "ogg", "wav", "pcm", "mkv", "alac"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 xcap = "0.4"
 enigo = "0.3"

@@ -13,7 +13,7 @@
       <div id="titlebar-drag" class="titlebar-drag" data-tauri-drag-region>
         <span class="titlebar-emblem"></span>
         <span class="titlebar-title">AI Local Studio — Cherry Studio + PC Agent</span>
-        <span id="titlebar-version" class="titlebar-ver">v0.3.1</span>
+        <span id="titlebar-version" class="titlebar-ver">v0.4.0</span>
       </div>
 
       <div class="titlebar-telemetry">
@@ -41,7 +41,7 @@
     <div id="app" class="app-shell">
     <!-- Left Icon Rail -->
     <aside class="nav-rail">
-      <div class="brand-logo" title="AI Local Studio v0.3.1">
+      <div class="brand-logo" title="AI Local Studio v0.4.0">
         <span class="brand-dot"></span>
       </div>
 
@@ -145,6 +145,9 @@
             <div class="composer-box">
               <div class="composer-tools">
                 <button id="btn-attach-image" class="btn btn-ghost btn-sm" title="Đính kèm ảnh từ máy (hoặc dán Ctrl+V)">🖼️ Ảnh</button>
+                <button id="btn-mic" class="btn btn-ghost btn-sm" title="Nói vào micro, AI Local chuyển giọng nói thành chữ (Whisper offline)">🎤 Nói</button>
+                <button id="btn-transcribe-file" class="btn btn-ghost btn-sm" title="Chuyển file âm thanh / video (mp3, wav, mp4...) thành chữ">🎧 File âm thanh</button>
+                <input id="hidden-audio-input" type="file" accept="audio/*,video/*,.mkv,.m4a,.flac,.ogg,.opus" hidden />
                 <button id="btn-attach-doc-2" class="btn btn-ghost btn-sm" title="Đính kèm PDF / Word / Excel / Code">📄 Tài liệu</button>
                 <input id="hidden-image-input" type="file" accept="image/*" multiple hidden />
                 <span class="composer-hint">Hỗ trợ dán ảnh trực tiếp bằng <b>Ctrl+V</b> · Enter để gửi · Shift+Enter xuống dòng</span>
@@ -419,12 +422,48 @@
               </label>
             </div>
 
+            <!-- Whisper (hearing) Card -->
+            <div class="card">
+              <div class="card-head-row">
+                <h3>🎤 Nghe giọng nói (Whisper offline)</h3>
+              </div>
+              <p class="muted">Qwen3-VL chỉ hiểu chữ và ảnh nên app dùng Whisper chạy bằng CPU (không tốn VRAM) để chuyển giọng nói thành chữ, rồi mới đưa cho AI.</p>
+              <div class="form-grid">
+                <label class="field"><span>Model Whisper</span>
+                  <select id="set-asr-model">
+                    <option value="tiny">tiny (~75 MB, nhanh, kém chính xác)</option>
+                    <option value="base">base (~142 MB)</option>
+                    <option value="small" selected>small (~466 MB, khuyên dùng cho tiếng Việt)</option>
+                    <option value="medium">medium (~1.5 GB, chính xác nhất, chậm hơn)</option>
+                  </select>
+                </label>
+                <label class="field"><span>Ngôn ngữ</span>
+                  <select id="set-asr-language">
+                    <option value="vi" selected>Tiếng Việt</option>
+                    <option value="en">English</option>
+                    <option value="auto">Tự nhận diện</option>
+                    <option value="ja">日本語</option>
+                    <option value="ko">한국어</option>
+                    <option value="zh">中文</option>
+                  </select>
+                </label>
+              </div>
+              <div class="update-actions-row">
+                <button id="btn-asr-download" class="btn btn-secondary">⬇️ Tải model Whisper</button>
+              </div>
+              <div id="asr-status-box" class="status-box">Đang kiểm tra model Whisper...</div>
+              <div id="asr-progress-wrap" class="update-progress-wrap hidden" style="margin-top:8px;">
+                <div class="progress-track"><div id="asr-progress-fill" class="progress-fill" style="width:0%"></div></div>
+                <span id="asr-progress-label" class="mono-tag">0%</span>
+              </div>
+            </div>
+
             <!-- Auto-Update Card -->
             <div class="card">
               <div class="card-head-row">
                 <h3>🚀 Tự động cập nhật ứng dụng</h3>
                 <div class="update-version-badges">
-                  <span id="app-version-badge" class="badge badge-cyan">v0.3.1</span>
+                  <span id="app-version-badge" class="badge badge-cyan">v0.4.0</span>
                   <span id="app-install-mode-badge" class="badge">Windows</span>
                 </div>
               </div>

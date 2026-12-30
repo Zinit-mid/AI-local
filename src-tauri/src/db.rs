@@ -26,6 +26,18 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub auto_install_updates: bool,
+    #[serde(default = "default_asr_model")]
+    pub asr_model: String,
+    #[serde(default = "default_asr_language")]
+    pub asr_language: String,
+}
+
+fn default_asr_model() -> String {
+    "small".to_string()
+}
+
+fn default_asr_language() -> String {
+    "vi".to_string()
 }
 
 impl Default for AppSettings {
@@ -44,6 +56,8 @@ impl Default for AppSettings {
             agent_max_image_width: 1280,
             auto_check_updates: true,
             auto_install_updates: false,
+            asr_model: default_asr_model(),
+            asr_language: default_asr_language(),
         }
     }
 }

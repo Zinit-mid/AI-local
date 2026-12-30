@@ -1,3 +1,4 @@
+pub mod asr;
 pub mod db;
 pub mod docs;
 pub mod gpu;
@@ -33,6 +34,7 @@ struct AppInfo {
 }
 
 pub struct AppState {
+    models_dir: PathBuf,
     pub db: Arc<Database>,
     pub chat_cancel: Arc<AtomicBool>,
     pub agent: Arc<AgentRuntime>,
@@ -858,6 +860,81 @@ fn window_control(app: AppHandle, action: String) -> Result<bool, String> {
     }
 }
 
+// ---------------- Speech-to-text (Whisper) ----------------
+
+#[tauri::command]
+fn get_asr_status(
+    state: State<'_, AppState>,
+    model: Option<String>,
+) -> Result<asr::AsrStatus, String> {
+    let model = match model {
+        Some(m) if !m.trim().is_empty() => m,
+        _ => state.db.get_settings()?.asr_model,
+    };
+    Ok(asr::status(&state.models_dir, &model))
+}
+
+#[tauri::command]
+async fn download_asr_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model: String,
+) -> Result<asr::AsrStatus, String> {
+    let dir = state.models_dir.clone();
+    asr::download_model(&dir, &model, |done, total| {
+        let _ = app.emit(
+            "asr-download-progress",
+            serde_json::json!({ "downloaded": done, "total": total }),
+        );
+    })
+    .await
+}
+
+async fn run_transcription(
+    state: &State<'_, AppState>,
+    data: Vec<u8>,
+    ext: Option<String>,
+) -> Result<String, String> {
+    let s = state.db.get_settings()?;
+    let model_file = asr::model_path(&state.models_dir, &s.asr_model);
+    let lang = s.asr_language.clone();
+    tokio::task::spawn_blocking(move || {
+        let samples = asr::decode_to_16k_mono(data, ext.as_deref())?;
+        asr::transcribe_samples(&model_file, &samples, &lang)
+    })
+    .await
+    .map_err(|e| format!("Tác vụ nhận dạng bị lỗi: {e}"))?
+}
+
+#[tauri::command]
+async fn transcribe_audio_base64(
+    state: State<'_, AppState>,
+    data_base64: String,
+    ext: Option<String>,
+) -> Result<String, String> {
+    use base64::Engine;
+    let raw = data_base64
+        .split_once(',')
+        .map(|(_, b)| b.to_string())
+        .unwrap_or(data_base64);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|e| format!("Dữ liệu âm thanh không hợp lệ: {e}"))?;
+    run_transcription(&state, bytes, ext).await
+}
+
+#[tauri::command]
+async fn transcribe_audio_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<String, String> {
+    let ext = std::path::Path::new(&path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_string());
+    let bytes = std::fs::read(&path).map_err(|e| format!("Không đọc được tệp: {e}"))?;
+    run_transcription(&state, bytes, ext).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -873,6 +950,7 @@ pub fn run() {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
             app.manage(AppState {
+                models_dir: app_data.join("models"),
                 db: Arc::new(db),
                 chat_cancel: Arc::new(AtomicBool::new(false)),
                 agent: Arc::new(AgentRuntime::default()),
@@ -910,7 +988,11 @@ pub fn run() {
             download_and_install_update,
             get_gpu_vram,
             unload_ollama_vram,
-            window_control
+            window_control,
+            get_asr_status,
+            download_asr_model,
+            transcribe_audio_base64,
+            transcribe_audio_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running AI Local Studio");

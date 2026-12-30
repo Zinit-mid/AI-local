@@ -20,7 +20,7 @@ const state = {
   agentRunning: false,
   agentLogs: [],
   // Auto-Updater
-  appInfo: { version: "0.3.1", install_mode: "portable" },
+  appInfo: { version: "0.4.0", install_mode: "portable" },
   pendingUpdate: null,
   isUpdating: false,
   vramTimer: null,
@@ -426,6 +426,8 @@ function bindChatEvents() {
 
   $("btn-attach-doc").addEventListener("click", handleAttachDocs);
   $("btn-attach-doc-2").addEventListener("click", handleAttachDocs);
+
+  initVoice();
 
   $("btn-attach-image").addEventListener("click", () => $("hidden-image-input").click());
   $("hidden-image-input").addEventListener("change", async (e) => {
@@ -1016,6 +1018,8 @@ function applySettingsToUI() {
   $("set-agent-allow-shell").checked = Boolean(s.agent_allow_shell);
   $("set-auto-check-updates").checked = s.auto_check_updates !== false;
   $("set-auto-install-updates").checked = Boolean(s.auto_install_updates);
+  $("set-asr-model").value = s.asr_model || "small";
+  $("set-asr-language").value = s.asr_language || "vi";
 
   // Sync PC Agent view controls
   setAgentMode(s.agent_mode);
@@ -1070,6 +1074,8 @@ function bindSettingsEvents() {
       agent_max_image_width: Number($("set-agent-img-width").value || 1280),
       auto_check_updates: $("set-auto-check-updates").checked,
       auto_install_updates: $("set-auto-install-updates").checked,
+      asr_model: $("set-asr-model").value || "small",
+      asr_language: $("set-asr-language").value || "vi",
     };
     try {
       await invoke("save_settings", { settings: updated });
@@ -1331,3 +1337,165 @@ function escapeHtmlSimple(str) {
 }
 
 window.addEventListener("DOMContentLoaded", init);
+
+// ---------------- Voice: mic + audio files -> text (Whisper) ----------------
+
+const voice = { recording: null };
+
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+function encodeWav16k(samples) {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buffer);
+  const w = (o, str) => { for (let i = 0; i < str.length; i++) v.setUint8(o + i, str.charCodeAt(i)); };
+  w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVE");
+  w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, "data"); v.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return buffer;
+}
+
+async function blobToWav16k(blob) {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+  ctx.close();
+  const frames = Math.ceil(decoded.duration * 16000);
+  const offline = new OfflineAudioContext(1, frames, 16000);
+  const src = offline.createBufferSource();
+  src.buffer = decoded;
+  src.connect(offline.destination);
+  src.start();
+  const rendered = await offline.startRendering();
+  return encodeWav16k(rendered.getChannelData(0));
+}
+
+function insertTranscript(text) {
+  const input = $("chat-input");
+  input.value = (input.value ? input.value.trimEnd() + "\n" : "") + text;
+  input.focus();
+  input.dispatchEvent(new Event("input"));
+}
+
+async function ensureAsrReady() {
+  const st = await invoke("get_asr_status");
+  if (!st.installed) {
+    showToast("Chưa có model Whisper. Vào Cài đặt → Nghe giọng nói để tải (một lần).", "error");
+    return false;
+  }
+  return true;
+}
+
+async function toggleMic() {
+  const btn = $("btn-mic");
+  if (voice.recording) {
+    voice.recording.stop();
+    return;
+  }
+  try {
+    if (!(await ensureAsrReady())) return;
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const rec = new MediaRecorder(stream);
+    const chunks = [];
+    rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    rec.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop());
+      voice.recording = null;
+      btn.classList.remove("recording");
+      btn.textContent = "🎤 Nói";
+      btn.disabled = true;
+      showToast("Đang chuyển giọng nói thành chữ...", "info");
+      try {
+        const wav = await blobToWav16k(new Blob(chunks, { type: rec.mimeType }));
+        const text = await invoke("transcribe_audio_base64", { dataBase64: arrayBufferToBase64(wav), ext: "wav" });
+        if (text) insertTranscript(text); else showToast("Không nghe thấy gì, hãy thử nói rõ hơn.", "error");
+      } catch (err) {
+        showToast("Lỗi nhận dạng giọng nói: " + err, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    };
+    rec.start();
+    voice.recording = rec;
+    btn.classList.add("recording");
+    btn.textContent = "⏹ Dừng ghi";
+  } catch (err) {
+    showToast("Không mở được micro: " + (err.message || err), "error");
+  }
+}
+
+async function transcribeAudioFile(file) {
+  if (!(await ensureAsrReady())) return;
+  const btn = $("btn-transcribe-file");
+  btn.disabled = true;
+  showToast(`Đang nghe "${file.name}" (file dài sẽ mất thời gian)...`, "info");
+  try {
+    const ext = (file.name.split(".").pop() || "").toLowerCase();
+    const text = await invoke("transcribe_audio_base64", { dataBase64: arrayBufferToBase64(await file.arrayBuffer()), ext });
+    if (text) insertTranscript(`[Nội dung âm thanh "${file.name}"]\n${text}`);
+    else showToast("Không nhận ra lời nói trong tệp.", "error");
+  } catch (err) {
+    showToast("Lỗi nhận dạng: " + err, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function refreshAsrStatus() {
+  try {
+    const st = await invoke("get_asr_status", { model: $("set-asr-model").value });
+    $("asr-status-box").textContent = st.installed
+      ? `✅ Model "${st.model}" đã sẵn sàng (${st.size_mb} MB).`
+      : `⚠️ Chưa tải model "${st.model}". Bấm "Tải model Whisper" (chỉ cần một lần). Nhớ bấm Lưu cài đặt để dùng model này.`;
+    $("btn-asr-download").textContent = st.installed ? "🔁 Tải lại model" : "⬇️ Tải model Whisper";
+  } catch (e) {
+    $("asr-status-box").textContent = "Không đọc được trạng thái Whisper: " + e;
+  }
+}
+
+function initVoice() {
+  $("btn-mic").addEventListener("click", toggleMic);
+  $("btn-transcribe-file").addEventListener("click", () => $("hidden-audio-input").click());
+  $("hidden-audio-input").addEventListener("change", async (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (f) await transcribeAudioFile(f);
+  });
+  $("btn-asr-download").addEventListener("click", async () => {
+    const model = $("set-asr-model").value;
+    $("asr-progress-wrap").classList.remove("hidden");
+    $("btn-asr-download").disabled = true;
+    try {
+      await invoke("download_asr_model", { model });
+      showToast("Đã tải xong model Whisper!", "success");
+    } catch (err) {
+      showToast("Lỗi tải model: " + err, "error");
+    } finally {
+      $("btn-asr-download").disabled = false;
+      $("asr-progress-wrap").classList.add("hidden");
+      await refreshAsrStatus();
+    }
+  });
+  $("set-asr-model").addEventListener("change", async () => {
+    await refreshAsrStatus();
+  });
+  listen("asr-download-progress", (event) => {
+    const { downloaded, total } = event.payload;
+    const pct = total ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
+    $("asr-progress-fill").style.width = pct + "%";
+    $("asr-progress-label").textContent = total
+      ? `${pct}% (${Math.round(downloaded / 1048576)}/${Math.round(total / 1048576)} MB)`
+      : `${Math.round(downloaded / 1048576)} MB`;
+  });
+  refreshAsrStatus();
+}

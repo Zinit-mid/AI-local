@@ -25,9 +25,14 @@ jobs:
         with:
           workspaces: "src-tauri -> target"
 
-      - name: Run Rust unit tests
+      - name: Point bindgen at the preinstalled LLVM (whisper.cpp build)
+        shell: pwsh
+        run: |
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Run Rust unit tests (release profile, shares build cache with the app build)
         working-directory: src-tauri
-        run: cargo test --verbose
+        run: cargo test --release --verbose
 
       - name: Build Tauri Windows app (Portable EXE + NSIS Installer)
         run: npx --yes @tauri-apps/cli@2 build
