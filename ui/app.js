@@ -20,7 +20,7 @@ const state = {
   agentRunning: false,
   agentLogs: [],
   // Auto-Updater
-  appInfo: { version: "0.4.0", install_mode: "portable" },
+  appInfo: { version: "0.4.1", install_mode: "portable" },
   pendingUpdate: null,
   isUpdating: false,
   vramTimer: null,

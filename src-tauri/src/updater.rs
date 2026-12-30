@@ -366,54 +366,61 @@ where
     Ok(target_path)
 }
 
-/// Build the Windows batch script that waits for the current app PID to exit,
-/// installs (NSIS silent `/S`) or replaces (Portable `.exe` with `.bak` rollback), and relaunches.
+/// Escape a path for embedding inside a PowerShell single-quoted string literal (`'...'`).
+fn ps_escape(path: &Path) -> String {
+    path.to_string_lossy().replace('\'', "''")
+}
+
+/// Build the Windows PowerShell script that waits for the current app PID to exit,
+/// installs (NSIS silent `/S`) or replaces (Portable `.exe` with `.bak` rollback + retry), and relaunches.
 pub fn build_windows_updater_script(
     pid: u32,
     downloaded_exe: &Path,
     current_exe: &Path,
     is_nsis_setup: bool,
 ) -> String {
-    let src = downloaded_exe.display();
-    let dst = current_exe.display();
+    let src = ps_escape(downloaded_exe);
+    let dst = ps_escape(current_exe);
 
     if is_nsis_setup {
         format!(
-            "@echo off\r\n\
-             chcp 65001 >NUL\r\n\
-             setlocal\r\n\
-             :waitloop\r\n\
-             tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
-             if \"%ERRORLEVEL%\"==\"0\" (\r\n\
-               timeout /t 1 /nobreak >NUL\r\n\
-               goto waitloop\r\n\
-             )\r\n\
-             start \"\" /wait \"{src}\" /S\r\n\
-             del /F /Q \"{src}\" >NUL 2>&1\r\n\
-             start \"\" \"{dst}\"\r\n\
-             del \"%~f0\" >NUL 2>&1\r\n"
+            "$ErrorActionPreference = 'SilentlyContinue'\r\n\
+             $src = '{src}'\r\n\
+             $dst = '{dst}'\r\n\
+             Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue\r\n\
+             Start-Sleep -Milliseconds 700\r\n\
+             Start-Process -FilePath $src -ArgumentList '/S' -Wait\r\n\
+             Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n\
+             if (Test-Path -LiteralPath $dst) {{ Start-Process -FilePath $dst }}\r\n\
+             Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n"
         )
     } else {
         format!(
-            "@echo off\r\n\
-             chcp 65001 >NUL\r\n\
-             setlocal\r\n\
-             :waitloop\r\n\
-             tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
-             if \"%ERRORLEVEL%\"==\"0\" (\r\n\
-               timeout /t 1 /nobreak >NUL\r\n\
-               goto waitloop\r\n\
-             )\r\n\
-             move /Y \"{dst}\" \"{dst}.bak\" >NUL 2>&1\r\n\
-             copy /Y \"{src}\" \"{dst}\" >NUL\r\n\
-             if errorlevel 1 (\r\n\
-               move /Y \"{dst}.bak\" \"{dst}\" >NUL 2>&1\r\n\
-               exit /b 1\r\n\
-             )\r\n\
-             del /F /Q \"{dst}.bak\" >NUL 2>&1\r\n\
-             del /F /Q \"{src}\" >NUL 2>&1\r\n\
-             start \"\" \"{dst}\"\r\n\
-             del \"%~f0\" >NUL 2>&1\r\n"
+            "$ErrorActionPreference = 'Stop'\r\n\
+             $src = '{src}'\r\n\
+             $dst = '{dst}'\r\n\
+             Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue\r\n\
+             Start-Sleep -Milliseconds 700\r\n\
+             $ok = $false\r\n\
+             for ($i = 0; $i -lt 10; $i++) {{\r\n\
+               try {{\r\n\
+                 if (Test-Path -LiteralPath $dst) {{ Move-Item -LiteralPath $dst -Destination \"$dst.bak\" -Force }}\r\n\
+                 Copy-Item -LiteralPath $src -Destination $dst -Force\r\n\
+                 $ok = $true\r\n\
+                 break\r\n\
+               }} catch {{\r\n\
+                 if ((Test-Path -LiteralPath \"$dst.bak\") -and (-not (Test-Path -LiteralPath $dst))) {{\r\n\
+                   Move-Item -LiteralPath \"$dst.bak\" -Destination $dst -Force -ErrorAction SilentlyContinue\r\n\
+                 }}\r\n\
+                 Start-Sleep -Milliseconds 500\r\n\
+               }}\r\n\
+             }}\r\n\
+             if ($ok) {{\r\n\
+               Remove-Item -LiteralPath \"$dst.bak\" -Force -ErrorAction SilentlyContinue\r\n\
+               Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n\
+               Start-Process -FilePath $dst\r\n\
+             }}\r\n\
+             Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n"
         )
     }
 }
@@ -421,10 +428,11 @@ pub fn build_windows_updater_script(
 #[cfg(target_os = "windows")]
 pub fn launch_self_update_installer(downloaded_exe: &Path, install_mode: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
+    // Use CREATE_NO_WINDOW alone (combining with DETACHED_PROCESS is invalid in Win32
+    // and can cause Windows 11 Terminal to pop up).
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("Không xác định được đường dẫn ứng dụng hiện tại: {e}"))?;
@@ -439,13 +447,25 @@ pub fn launch_self_update_installer(downloaded_exe: &Path, install_mode: &str) -
     let script_content = build_windows_updater_script(pid, downloaded_exe, &current_exe, is_nsis);
     let script_path = std::env::temp_dir()
         .join("ai-local-studio-updater")
-        .join(format!("apply-update-{pid}.bat"));
+        .join(format!("apply-update-{pid}.ps1"));
     std::fs::write(&script_path, script_content)
         .map_err(|e| format!("Không thể ghi script cập nhật: {e}"))?;
 
-    Command::new("cmd")
-        .args(["/C", &script_path.to_string_lossy()])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Không thể khởi chạy trình cập nhật tự động: {e}"))?;
 
@@ -510,9 +530,9 @@ mod tests {
             Path::new(r"C:\Users\Me\AppData\Local\AI Local Studio\ai-local-studio.exe"),
             true,
         );
-        assert!(nsis_script.contains("PID eq 4242"));
-        assert!(nsis_script.contains("start \"\" /wait \"C:\\Temp\\setup.exe\" /S"));
-        assert!(nsis_script.contains("start \"\" \"C:\\Users\\Me\\AppData\\Local\\AI Local Studio\\ai-local-studio.exe\""));
+        assert!(nsis_script.contains("Wait-Process -Id 4242"));
+        assert!(nsis_script.contains("Start-Process -FilePath $src -ArgumentList '/S' -Wait"));
+        assert!(nsis_script.contains("Start-Process -FilePath $dst"));
 
         let portable_script = build_windows_updater_script(
             5151,
@@ -520,7 +540,8 @@ mod tests {
             Path::new(r"C:\Desktop\AI-Local-Studio.exe"),
             false,
         );
-        assert!(portable_script.contains("move /Y \"C:\\Desktop\\AI-Local-Studio.exe\" \"C:\\Desktop\\AI-Local-Studio.exe.bak\""));
-        assert!(portable_script.contains("copy /Y \"C:\\Temp\\portable.exe\" \"C:\\Desktop\\AI-Local-Studio.exe\""));
+        assert!(portable_script.contains("Wait-Process -Id 5151"));
+        assert!(portable_script.contains("Move-Item -LiteralPath $dst -Destination \"$dst.bak\" -Force"));
+        assert!(portable_script.contains("Copy-Item -LiteralPath $src -Destination $dst -Force"));
     }
 }
