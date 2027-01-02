@@ -18,9 +18,10 @@ const state = {
   monitors: [],
   agentMode: "confirm",
   agentRunning: false,
-  agentLogs: [],
+  agentChatBusy: false,
+  agentFeed: [], // chronological mix of { type: 'chat' | 'step', ... }
   // Auto-Updater
-  appInfo: { version: "0.4.1", install_mode: "portable" },
+  appInfo: { version: "0.4.2", install_mode: "portable" },
   pendingUpdate: null,
   isUpdating: false,
   vramTimer: null,
@@ -112,7 +113,7 @@ async function setupTauriEventListeners() {
   await listen("agent-step-logged", (event) => {
     const stepEvt = event.payload;
     $("agent-approval-card").classList.add("hidden");
-    state.agentLogs.unshift(stepEvt);
+    state.agentFeed.push({ type: "step", stepEvt });
     renderAgentLogs();
     if (stepEvt.screenshot_b64) {
       displayAgentScreenshot(stepEvt.screenshot_b64, stepEvt.x_pct, stepEvt.y_pct, stepEvt.screen_x, stepEvt.screen_y);
@@ -745,15 +746,90 @@ async function loadMonitors() {
   }
 }
 
+function updateAgentCapabilityBadges() {
+  const pill = $("cap-shell-pill");
+  const cb = $("agent-allow-shell");
+  if (!pill || !cb) return;
+  if (cb.checked) {
+    pill.textContent = "💻 PowerShell: ĐANG BẬT";
+    pill.classList.remove("cap-off");
+    pill.classList.add("cap-warn");
+  } else {
+    pill.textContent = "🔒 PowerShell: Đang tắt";
+    pill.classList.remove("cap-warn");
+    pill.classList.add("cap-off");
+  }
+}
+
+function updateAgentChatModeUI() {
+  const pill = $("agent-chat-status-pill");
+  const input = $("agent-chat-input");
+  const sendBtn = $("btn-agent-chat-send");
+  if (!pill || !input || !sendBtn) return;
+
+  if (state.agentRunning) {
+    pill.textContent = "Chế độ: Chỉnh hướng trực tiếp (đang chạy)";
+    pill.classList.add("mode-steer");
+    input.placeholder = "Nhắn hướng dẫn sửa ngay cho Agent (vd: Bấm nhầm rồi, cuộn xuống tìm nút Lưu ở góc dưới phải)...";
+    sendBtn.textContent = "Chỉnh hướng";
+  } else {
+    pill.textContent = "Chế độ: Thảo luận & Lập kế hoạch";
+    pill.classList.remove("mode-steer");
+    input.placeholder = "Chat bàn cách làm với Agent (vd: Tôi muốn xuất báo cáo từ web X sang Excel, nên làm từng bước thế nào?)...";
+    sendBtn.textContent = "Gửi";
+  }
+}
+
 function bindAgentEvents() {
   $("mode-confirm-btn").addEventListener("click", () => setAgentMode("confirm"));
   $("mode-auto-btn").addEventListener("click", () => setAgentMode("auto"));
 
+  // Grouped preset tabs
+  document.querySelectorAll(".preset-tab[data-preset-cat]").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      const cat = tab.dataset.presetCat;
+      document.querySelectorAll(".preset-tab[data-preset-cat]").forEach((t) => {
+        t.classList.toggle("active", t === tab);
+      });
+      document.querySelectorAll("#agent-preset-chips .chip-btn").forEach((chip) => {
+        chip.classList.toggle("hidden", chip.dataset.cat !== cat);
+      });
+    });
+  });
+
+  // Preset chips
   document.querySelectorAll(".chip-btn[data-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
       $("agent-goal-input").value = btn.dataset.preset;
       $("agent-goal-input").focus();
+      if (btn.dataset.requireShell === "true" && !$("agent-allow-shell").checked) {
+        $("agent-allow-shell").checked = true;
+        updateAgentCapabilityBadges();
+        showToast("Đã tự động bật 'Cho phép Shell' cho tác vụ PowerShell này.", "info");
+      }
     });
+  });
+
+  // Sync Shell capability pill <-> checkbox
+  $("agent-allow-shell").addEventListener("change", updateAgentCapabilityBadges);
+  const capShellPill = $("cap-shell-pill");
+  if (capShellPill) {
+    capShellPill.addEventListener("click", () => {
+      $("agent-allow-shell").checked = !$("agent-allow-shell").checked;
+      updateAgentCapabilityBadges();
+    });
+  }
+  updateAgentCapabilityBadges();
+  updateAgentChatModeUI();
+
+  // Enter to run in task box (Shift+Enter for newline)
+  $("agent-goal-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (!state.agentRunning) {
+        startPcAgentTask();
+      }
+    }
   });
 
   $("btn-test-capture").addEventListener("click", async () => {
@@ -767,41 +843,187 @@ function bindAgentEvents() {
     }
   });
 
-  $("btn-agent-start").addEventListener("click", async () => {
-    const goal = $("agent-goal-input").value.trim();
-    if (!goal) {
-      showToast("Hãy nhập mục tiêu bạn muốn PC Agent thực hiện.", "error");
-      return;
-    }
-    state.agentLogs = [];
-    renderAgentLogs();
-    setAgentRunningUI(true);
-    try {
-      await invoke("start_pc_agent", {
-        goal,
-        mode: state.agentMode,
-        model: $("agent-model-select").value || null,
-        monitorIndex: Number($("agent-monitor-select").value || 0),
-        allowShell: $("agent-allow-shell").checked,
-        maxSteps: Number($("agent-max-steps").value || 15),
-        stepDelayMs: Number($("agent-delay-ms").value || 900),
-      });
-    } catch (err) {
-      setAgentRunningUI(false);
-      showToast(String(err), "error");
-    }
-  });
-
+  $("btn-agent-start").addEventListener("click", startPcAgentTask);
   $("btn-agent-stop").addEventListener("click", triggerEmergencyStop);
 
   $("btn-approve-step").addEventListener("click", () => sendAgentDecision("approve"));
   $("btn-skip-step").addEventListener("click", () => sendAgentDecision("skip"));
   $("btn-reject-stop").addEventListener("click", () => sendAgentDecision("stop"));
 
-  $("btn-clear-agent-log").addEventListener("click", () => {
-    state.agentLogs = [];
-    renderAgentLogs();
+  // Inline guidance inside Approval Card
+  const sendApprovalGuide = async () => {
+    const inp = $("approval-guide-input");
+    const msg = inp.value.trim();
+    if (!msg) return;
+    inp.value = "";
+    await sendAgentGuidance(msg);
+  };
+  $("btn-approval-guide").addEventListener("click", sendApprovalGuide);
+  $("approval-guide-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      sendApprovalGuide();
+    }
   });
+
+  // Interactive Chat & Guidance Composer on right panel
+  $("btn-agent-chat-send").addEventListener("click", sendAgentChatOrGuidance);
+  $("agent-chat-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendAgentChatOrGuidance();
+    }
+  });
+
+  // Reset session button
+  $("btn-clear-agent-log").addEventListener("click", async () => {
+    state.agentFeed = [];
+    renderAgentLogs();
+    try {
+      await invoke("clear_pc_agent_session");
+      showToast("Đã tạo phiên PC Agent mới (xóa ngữ cảnh cũ).", "info");
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+}
+
+async function startPcAgentTask() {
+  const goal = $("agent-goal-input").value.trim();
+  if (!goal) {
+    showToast("Hãy nhập mục tiêu bạn muốn PC Agent thực hiện.", "error");
+    $("agent-goal-input").focus();
+    return;
+  }
+
+  const autoMinimize = Boolean($("agent-auto-minimize")?.checked);
+  state.agentFeed.push({
+    type: "chat",
+    role: "user",
+    meta: "🎯 Giao việc cho PC Agent",
+    text: goal,
+  });
+  renderAgentLogs();
+  setAgentRunningUI(true);
+
+  if (state.agentMode === "auto" && autoMinimize) {
+    showToast("Đang thu nhỏ cửa sổ để AI quan sát màn hình... (sẽ tự mở lại khi xong)", "info");
+  }
+
+  try {
+    await invoke("start_pc_agent", {
+      goal,
+      mode: state.agentMode,
+      model: $("agent-model-select").value || null,
+      monitorIndex: Number($("agent-monitor-select").value || 0),
+      allowShell: $("agent-allow-shell").checked,
+      maxSteps: Number($("agent-max-steps").value || 15),
+      stepDelayMs: Number($("agent-delay-ms").value || 900),
+      autoMinimize,
+      keepHistory: true,
+    });
+  } catch (err) {
+    setAgentRunningUI(false);
+    showToast(String(err), "error");
+  }
+}
+
+async function sendAgentGuidance(msg) {
+  try {
+    const mode = await invoke("guide_pc_agent", { message: msg });
+    if (mode === "immediate") {
+      $("agent-approval-card").classList.add("hidden");
+      showToast("💬 Đã gửi chỉnh hướng — AI đang tính lại bước hiện tại!", "success");
+    } else if (mode === "queued") {
+      state.agentFeed.push({
+        type: "chat",
+        role: "guide",
+        meta: "💬 Chỉ dẫn gửi giữa chừng (chờ bước tiếp theo)",
+        text: msg,
+      });
+      renderAgentLogs();
+      showToast("💬 Đã đưa chỉ dẫn vào hàng đợi cho bước tiếp theo.", "info");
+    } else {
+      state.agentFeed.push({
+        type: "chat",
+        role: "guide",
+        meta: "💬 Ghi chú hướng dẫn cho lần chạy tới",
+        text: msg,
+      });
+      renderAgentLogs();
+      showToast("Đã lưu hướng dẫn vào ngữ cảnh phiên hiện tại.", "info");
+    }
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+}
+
+async function sendAgentChatOrGuidance() {
+  const input = $("agent-chat-input");
+  const msg = input.value.trim();
+  if (!msg) return;
+
+  if (state.agentRunning) {
+    input.value = "";
+    await sendAgentGuidance(msg);
+    return;
+  }
+
+  if (state.agentChatBusy) return;
+  state.agentChatBusy = true;
+  input.value = "";
+  const sendBtn = $("btn-agent-chat-send");
+  sendBtn.disabled = true;
+
+  const includeScreen = Boolean($("agent-chat-include-screen")?.checked);
+  state.agentFeed.push({
+    type: "chat",
+    role: "user",
+    meta: includeScreen ? "👤 Bạn (kèm ảnh màn hình)" : "👤 Bạn",
+    text: msg,
+  });
+  const pendingIdx = state.agentFeed.length;
+  state.agentFeed.push({
+    type: "chat",
+    role: "assistant",
+    meta: "🤖 PC Agent đang suy nghĩ...",
+    text: "Đang phân tích yêu cầu và lập kế hoạch...",
+    pending: true,
+  });
+  renderAgentLogs();
+
+  try {
+    const reply = await invoke("chat_pc_agent", {
+      message: msg,
+      model: $("agent-model-select").value || null,
+      monitorIndex: Number($("agent-monitor-select").value || 0),
+      includeScreen,
+      allowShell: $("agent-allow-shell").checked,
+    });
+    state.agentFeed[pendingIdx] = {
+      type: "chat",
+      role: "assistant",
+      meta: "🤖 PC Agent (Tư vấn & Kế hoạch)",
+      text: reply,
+      markdown: true,
+    };
+    // If task box is empty, pre-fill with user's message so clicking Run is 1 click away
+    if (!$("agent-goal-input").value.trim()) {
+      $("agent-goal-input").value = msg;
+    }
+  } catch (err) {
+    state.agentFeed[pendingIdx] = {
+      type: "chat",
+      role: "assistant",
+      meta: "❌ Lỗi trao đổi với PC Agent",
+      text: String(err),
+    };
+    showToast(String(err), "error");
+  } finally {
+    state.agentChatBusy = false;
+    sendBtn.disabled = false;
+    renderAgentLogs();
+  }
 }
 
 function setAgentMode(mode) {
@@ -814,6 +1036,7 @@ function setAgentRunningUI(running) {
   state.agentRunning = running;
   $("btn-agent-start").disabled = running;
   $("btn-agent-stop").disabled = !running;
+  updateAgentChatModeUI();
 }
 
 async function triggerEmergencyStop() {
@@ -844,6 +1067,8 @@ function showPendingApproval(stepEvt) {
     stepEvt.screen_x != null && stepEvt.screen_y != null
       ? `Tọa độ màn hình: (${stepEvt.screen_x}, ${stepEvt.screen_y})`
       : "";
+  const guideInp = $("approval-guide-input");
+  if (guideInp) guideInp.value = "";
 
   if (stepEvt.screenshot_b64) {
     displayAgentScreenshot(stepEvt.screenshot_b64, stepEvt.x_pct, stepEvt.y_pct, stepEvt.screen_x, stepEvt.screen_y);
@@ -871,23 +1096,42 @@ function displayAgentScreenshot(b64, xPct, yPct, screenX, screenY) {
 function renderAgentLogs() {
   const list = $("agent-log-list");
   list.innerHTML = "";
-  if (state.agentLogs.length === 0) {
-    list.innerHTML = `<div class="muted-hint empty-log">Chưa có bước nào được ghi lại.</div>`;
+  if (state.agentFeed.length === 0) {
+    list.innerHTML = `<div class="muted-hint empty-log">Bạn có thể <b>chat bàn kế hoạch</b> với Agent ở ô bên dưới trước khi chạy, hoặc nhập thẳng công việc vào khung <b>🎯 Giao việc cho PC Agent</b>. Khi Agent đang chạy, bạn vẫn có thể nhắn vào đây để chỉnh hướng ngay lập tức.</div>`;
     return;
   }
 
   const statusMap = {
     executed: "✅ Đã chạy",
     skipped: "⏭️ Bỏ qua",
+    guided: "💬 Đã chỉnh hướng",
     done: "🎉 Hoàn thành",
     error: "❌ Lỗi",
     stopped: "🛑 Đã dừng",
     pending: "⏳ Chờ duyệt",
   };
 
-  for (const item of state.agentLogs) {
+  for (const entry of state.agentFeed) {
+    if (entry.type === "chat") {
+      const bubble = document.createElement("div");
+      bubble.className = `agent-chat-bubble role-${entry.role}`;
+      const bodyHtml = entry.markdown
+        ? `<div class="md-body">${renderMarkdown(entry.text)}</div>`
+        : `<div>${escapeHtmlSimple(entry.text)}</div>`;
+      bubble.innerHTML = `
+        <div class="agent-chat-bubble-meta">${escapeHtmlSimple(entry.meta || "")}</div>
+        ${bodyHtml}
+      `;
+      list.appendChild(bubble);
+      if (entry.markdown) {
+        bindCopyButtons(bubble);
+      }
+      continue;
+    }
+
+    const item = entry.stepEvt;
     const card = document.createElement("div");
-    card.className = "step-card";
+    card.className = `step-card${item.status === "guided" ? " status-guided" : ""}`;
     card.innerHTML = `
       <div class="step-card-head">
         <strong>Bước #${item.step}</strong>
@@ -904,6 +1148,8 @@ function renderAgentLogs() {
     };
     list.appendChild(card);
   }
+
+  list.scrollTop = list.scrollHeight;
 }
 
 // ==================== ASSISTANTS ====================
@@ -1026,6 +1272,7 @@ function applySettingsToUI() {
   $("agent-max-steps").value = String(s.agent_max_steps);
   $("agent-delay-ms").value = String(s.agent_step_delay_ms);
   $("agent-allow-shell").checked = Boolean(s.agent_allow_shell);
+  updateAgentCapabilityBadges();
 }
 
 function renderSettingsModelsTable() {

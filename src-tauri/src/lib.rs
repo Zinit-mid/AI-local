@@ -11,9 +11,9 @@ use docs::{build_document_context, parse_document_file};
 use gpu::{get_vram_stats, unload_all_ollama_models, GpuVramStats};
 use llm::{check_ollama_status, stream_chat_completion, LlmInputMessage, OllamaStatus};
 use pc_agent::{
-    capture_monitor, describe_action, execute_planned_action, list_monitors as get_monitors,
-    norm_to_percent, norm_to_screen, request_next_agent_action, AgentRuntime, AgentStepEvent,
-    AgentUserDecision, CapturedScreen, MonitorInfo,
+    capture_monitor, chat_with_pc_agent, describe_action, execute_planned_action,
+    list_monitors as get_monitors, norm_to_percent, norm_to_screen, request_next_agent_action,
+    AgentRuntime, AgentStepEvent, AgentUserDecision, CapturedScreen, MonitorInfo,
 };
 use updater::{
     check_for_updates, detect_current_install_mode, download_and_verify_update,
@@ -399,6 +399,91 @@ async fn approve_agent_step(state: State<'_, AppState>, decision: String) -> Res
 }
 
 #[tauri::command]
+async fn guide_pc_agent(state: State<'_, AppState>, message: String) -> Result<String, String> {
+    let trimmed = message.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Hãy nhập nội dung hướng dẫn cho PC Agent.".to_string());
+    }
+    let applied_immediately = state.agent.push_guidance(trimmed.clone()).await;
+    if applied_immediately {
+        Ok("immediate".to_string())
+    } else if state.agent.running.load(Ordering::SeqCst) {
+        Ok("queued".to_string())
+    } else {
+        state
+            .agent
+            .append_session_history(format!("[CHỈ DẪN TỪ NGƯỜI DÙNG]: {trimmed}"))
+            .await;
+        Ok("saved".to_string())
+    }
+}
+
+#[tauri::command]
+async fn chat_pc_agent(
+    state: State<'_, AppState>,
+    message: String,
+    model: Option<String>,
+    monitor_index: usize,
+    include_screen: Option<bool>,
+    allow_shell: Option<bool>,
+) -> Result<String, String> {
+    let trimmed = message.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Hãy nhập nội dung trao đổi với PC Agent.".to_string());
+    }
+
+    let settings = state.db.get_settings()?;
+    let effective_model = model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| settings.default_model.clone());
+    let effective_allow_shell = allow_shell.unwrap_or(settings.agent_allow_shell);
+    let max_img_w = settings.agent_max_image_width;
+
+    let screen = if include_screen.unwrap_or(false) {
+        let cap = tokio::task::spawn_blocking(move || capture_monitor(monitor_index, max_img_w))
+            .await
+            .map_err(|e| format!("Lỗi tác vụ chụp màn hình: {e}"))??;
+        Some(cap)
+    } else {
+        None
+    };
+
+    let history = state.agent.snapshot_session_history().await;
+    let reply = chat_with_pc_agent(
+        &settings.ollama_base_url,
+        &effective_model,
+        settings.request_timeout_secs,
+        &trimmed,
+        &history,
+        screen.as_ref(),
+        effective_allow_shell,
+    )
+    .await?;
+
+    state
+        .agent
+        .append_session_history(format!("[TRAO ĐỔI - NGƯỜI DÙNG]: {trimmed}"))
+        .await;
+    let compact_reply = if reply.chars().count() > 400 {
+        format!("{}...", reply.chars().take(400).collect::<String>())
+    } else {
+        reply.clone()
+    };
+    state
+        .agent
+        .append_session_history(format!("[TRAO ĐỔI - AGENT]: {compact_reply}"))
+        .await;
+
+    Ok(reply)
+}
+
+#[tauri::command]
+async fn clear_pc_agent_session(state: State<'_, AppState>) -> Result<(), String> {
+    state.agent.clear_session().await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn stop_pc_agent(state: State<'_, AppState>) -> Result<(), String> {
     state.agent.emergency_stop().await;
     Ok(())
@@ -415,6 +500,8 @@ async fn start_pc_agent(
     allow_shell: Option<bool>,
     max_steps: Option<u32>,
     step_delay_ms: Option<u64>,
+    auto_minimize: Option<bool>,
+    keep_history: Option<bool>,
 ) -> Result<(), String> {
     let goal = goal.trim().to_string();
     if goal.is_empty() {
@@ -442,6 +529,8 @@ async fn start_pc_agent(
         .clamp(200, 10_000);
     let effective_allow_shell = allow_shell.unwrap_or(settings.agent_allow_shell);
     let is_confirm_mode = mode != "auto";
+    let should_auto_minimize = !is_confirm_mode && auto_minimize.unwrap_or(false);
+    let should_keep_history = keep_history.unwrap_or(true);
     let base_url = settings.ollama_base_url.clone();
     let timeout_secs = settings.request_timeout_secs;
     let max_img_w = settings.agent_max_image_width;
@@ -449,7 +538,12 @@ async fn start_pc_agent(
     let agent = Arc::clone(&state.agent);
 
     tokio::spawn(async move {
-        let mut history: Vec<String> = Vec::new();
+        let mut history: Vec<String> = if should_keep_history {
+            agent.snapshot_session_history().await
+        } else {
+            Vec::new()
+        };
+        history.push(format!("[MỤC TIÊU MỚI]: {goal}"));
 
         let emit_status = |status: &str, step: u32, message: String| {
             let _ = app.emit(
@@ -463,10 +557,42 @@ async fn start_pc_agent(
             );
         };
 
+        let mut did_auto_minimize = false;
+        if should_auto_minimize {
+            if let Some(win) = app.get_webview_window("main") {
+                if win.minimize().is_ok() {
+                    did_auto_minimize = true;
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                }
+            }
+        }
+
         for step in 1..=effective_max_steps {
             if agent.stop_flag.load(Ordering::SeqCst) {
                 emit_status("stopped", step, "Đã kích hoạt Dừng khẩn cấp.".to_string());
                 break;
+            }
+
+            // Inject any queued guidance sent by user while agent was busy
+            let queued_notes = agent.drain_guidance().await;
+            for note in queued_notes {
+                history.push(format!("[CHỈ DẪN TỪ NGƯỜI DÙNG]: {note}"));
+                let _ = app.emit(
+                    "agent-step-logged",
+                    AgentStepEvent {
+                        step,
+                        status: "guided".into(),
+                        thought: note.clone(),
+                        action_label: "Chỉ dẫn bổ sung từ bạn".into(),
+                        planned: None,
+                        screen_x: None,
+                        screen_y: None,
+                        x_pct: None,
+                        y_pct: None,
+                        screenshot_b64: None,
+                        detail: "Đã đưa hướng dẫn mới vào ngữ cảnh cho bước tiếp theo.".into(),
+                    },
+                );
             }
 
             emit_status("capturing", step, format!("Bước {step}: Đang chụp màn hình..."));
@@ -570,6 +696,7 @@ async fn start_pc_agent(
                     .summary
                     .clone()
                     .unwrap_or_else(|| planned.thought.clone());
+                history.push(format!("Bước {step}: [{status}] {summary}"));
                 let _ = app.emit(
                     "agent-step-logged",
                     AgentStepEvent {
@@ -601,7 +728,7 @@ async fn start_pc_agent(
                 emit_status(
                     "awaiting_approval",
                     step,
-                    format!("Bước {step}: Chờ bạn xác nhận — {action_label}"),
+                    format!("Bước {step}: Chờ bạn xác nhận hoặc nhắn chỉnh hướng — {action_label}"),
                 );
 
                 let _ = app.emit(
@@ -617,7 +744,7 @@ async fn start_pc_agent(
                         x_pct,
                         y_pct,
                         screenshot_b64: Some(screen.jpeg_base64.clone()),
-                        detail: "Bấm Chấp nhận để thực thi, Bỏ qua để thử lại, hoặc Dừng.".into(),
+                        detail: "Bấm Chấp nhận, Bỏ qua, hoặc nhắn hướng dẫn chỉnh sửa cho AI.".into(),
                     },
                 );
 
@@ -659,6 +786,28 @@ async fn start_pc_agent(
                                 y_pct,
                                 screenshot_b64: Some(screen.jpeg_base64),
                                 detail: "Đã bỏ qua bước này, AI sẽ chụp lại màn hình.".into(),
+                            },
+                        );
+                        continue;
+                    }
+                    AgentUserDecision::Guide(note) => {
+                        history.push(format!(
+                            "Bước {step}: [NGƯỜI DÙNG CHỈNH HƯỚNG] Không làm '{action_label}'. Chỉ dẫn mới: {note}"
+                        ));
+                        let _ = app.emit(
+                            "agent-step-logged",
+                            AgentStepEvent {
+                                step,
+                                status: "guided".into(),
+                                thought: note,
+                                action_label: format!("Chỉnh hướng thay cho: {action_label}"),
+                                planned: None,
+                                screen_x: None,
+                                screen_y: None,
+                                x_pct: None,
+                                y_pct: None,
+                                screenshot_b64: Some(screen.jpeg_base64),
+                                detail: "AI đang tính lại thao tác theo hướng dẫn của bạn...".into(),
                             },
                         );
                         continue;
@@ -745,9 +894,17 @@ async fn start_pc_agent(
             }
         }
 
+        agent.replace_session_history(history).await;
         agent.running.store(false, Ordering::SeqCst);
         let mut guard = agent.pending_tx.lock().await;
         *guard = None;
+
+        if did_auto_minimize {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+        }
     });
 
     Ok(())
@@ -982,6 +1139,9 @@ pub fn run() {
             capture_screen_preview,
             start_pc_agent,
             approve_agent_step,
+            guide_pc_agent,
+            chat_pc_agent,
+            clear_pc_agent_session,
             stop_pc_agent,
             get_app_info,
             check_app_updates,

@@ -69,10 +69,11 @@ pub struct AgentStepEvent {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentUserDecision {
     Approve,
     Skip,
+    Guide(String),
     Stop,
 }
 
@@ -80,6 +81,8 @@ pub struct AgentRuntime {
     pub running: Arc<AtomicBool>,
     pub stop_flag: Arc<AtomicBool>,
     pub pending_tx: Arc<Mutex<Option<oneshot::Sender<AgentUserDecision>>>>,
+    pub pending_guidance: Arc<Mutex<Vec<String>>>,
+    pub session_history: Arc<Mutex<Vec<String>>>,
 }
 
 impl Default for AgentRuntime {
@@ -88,6 +91,8 @@ impl Default for AgentRuntime {
             running: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             pending_tx: Arc::new(Mutex::new(None)),
+            pending_guidance: Arc::new(Mutex::new(Vec::new())),
+            session_history: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -112,6 +117,56 @@ impl AgentRuntime {
         } else {
             Err("Hiện không có bước nào đang chờ xác nhận".to_string())
         }
+    }
+
+    /// Inject user guidance mid-run. If awaiting approval, wakes it immediately with Guide(note);
+    /// otherwise queues it for the next step. Returns true if applied immediately.
+    pub async fn push_guidance(&self, note: String) -> bool {
+        let trimmed = note.trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut guard = self.pending_tx.lock().await;
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(AgentUserDecision::Guide(trimmed));
+            return true;
+        }
+        drop(guard);
+        let mut q = self.pending_guidance.lock().await;
+        q.push(trimmed);
+        false
+    }
+
+    pub async fn drain_guidance(&self) -> Vec<String> {
+        let mut q = self.pending_guidance.lock().await;
+        std::mem::take(&mut *q)
+    }
+
+    pub async fn append_session_history(&self, entry: String) {
+        let mut hist = self.session_history.lock().await;
+        hist.push(entry);
+        if hist.len() > 30 {
+            let excess = hist.len() - 30;
+            hist.drain(0..excess);
+        }
+    }
+
+    pub async fn snapshot_session_history(&self) -> Vec<String> {
+        self.session_history.lock().await.clone()
+    }
+
+    pub async fn replace_session_history(&self, mut entries: Vec<String>) {
+        if entries.len() > 30 {
+            let excess = entries.len() - 30;
+            entries.drain(0..excess);
+        }
+        let mut hist = self.session_history.lock().await;
+        *hist = entries;
+    }
+
+    pub async fn clear_session(&self) {
+        self.session_history.lock().await.clear();
+        self.pending_guidance.lock().await.clear();
     }
 }
 
@@ -674,9 +729,10 @@ pub async fn request_next_agent_action(
         r#"Bạn là PC GUI Agent (kết hợp UI-TARS / OpenClaw) điều khiển máy tính hệ điều hành {os_name}.
 Quan sát ảnh chụp màn hình hiện tại và chọn ĐÚNG 1 hành động tiếp theo để hoàn thành mục tiêu của người dùng.
 
-QUY TẮC TỌA ĐỘ:
+QUY TẮC TỌA ĐỘ & CHỈ DẪN:
 - Tất cả tọa độ x, y PHẢI dùng hệ quy chuẩn chuẩn hóa từ 0 đến 1000 (0,0 là góc trên trái; 1000,1000 là góc dưới phải của ảnh màn hình).
 - Phải nhắm chính xác vào tâm nút bấm / ô nhập liệu nhìn thấy trong ảnh.
+- ƯU TIÊN TUYỆT ĐỐI mọi dòng `[CHỈ DẪN TỪ NGƯỜI DÙNG]`, `[NGƯỜI DÙNG CHỈNH HƯỚNG]`, hoặc kế hoạch đã thống nhất trong lịch sử. Nếu người dùng bảo không làm một thao tác hoặc chỉ rõ vị trí/cách làm khác, PHẢI làm theo ngay.
 
 CHỈ TRẢ VỀ ĐÚNG 1 ĐỐI TƯỢNG JSON DUY NHẤT (không bọc text thừa), chọn 1 trong các mẫu sau:
 - {{"thought":"Lý do ngắn gọn bằng tiếng Việt","action":"click","x":500,"y":300}}
@@ -699,7 +755,7 @@ CHỈ TRẢ VỀ ĐÚNG 1 ĐỐI TƯỢNG JSON DUY NHẤT (không bọc text th�
     };
 
     let user_text = format!(
-        "MỤC TIÊU: {goal}\nBƯỚC HIỆN TẠI: {step}/{max_steps}\nĐỘ PHÂN GIẢI MÀN HÌNH THỰC: {}x{}\nLỊCH SỬ CÁC BƯỚC ĐÃ LÀM:\n{history_block}\n\nHãy nhìn ảnh màn hình hiện tại và trả về JSON cho hành động tiếp theo.",
+        "MỤC TIÊU: {goal}\nBƯỚC HIỆN TẠI: {step}/{max_steps}\nĐỘ PHÂN GIẢI MÀN HÌNH THỰC: {}x{}\nLỊCH SỬ CÁC BƯỚC & HƯỚNG DẪN:\n{history_block}\n\nHãy nhìn ảnh màn hình hiện tại và trả về JSON cho hành động tiếp theo.",
         screen.orig_width, screen.orig_height
     );
 
@@ -718,6 +774,82 @@ CHỈ TRẢ VỀ ĐÚNG 1 ĐỐI TƯỢNG JSON DUY NHẤT (không bọc text th�
 
     let raw = complete_non_streaming(base_url, model, &messages, 0.1, timeout_secs).await?;
     parse_planned_action(&raw)
+}
+
+/// Interactive planning/discussion chat with the PC Agent before or between task runs.
+pub async fn chat_with_pc_agent(
+    base_url: &str,
+    model: &str,
+    timeout_secs: u64,
+    user_message: &str,
+    history: &[String],
+    screen: Option<&CapturedScreen>,
+    allow_shell: bool,
+) -> Result<String, String> {
+    let os_name = std::env::consts::OS;
+    let shell_note = if allow_shell {
+        "ĐANG BẬT (có thể dùng lệnh PowerShell/CMD khi chạy)"
+    } else {
+        "Đang tắt (chỉ dùng chuột/bàn phím; nếu cần PowerShell hãy nhắc người dùng bật 'Cho phép Shell')"
+    };
+
+    let system_prompt = format!(
+        r#"Bạn là trợ lý lập kế hoạch và điều phối cho PC GUI Agent trên hệ điều hành {os_name}.
+Người dùng đang trao đổi trực tiếp với bạn để giao việc cụ thể, thống nhất cách làm, hoặc hỏi về màn hình hiện tại TRƯỚC hoặc GIỮA các lần chạy Agent.
+
+Khả năng hiện có của PC Agent:
+- Chuột: click, double-click, click phải, di chuyển, kéo thả, cuộn trang.
+- Bàn phím: gõ văn bản, tổ hợp phím (Win+R, Ctrl+L, Ctrl+C, Alt+Tab...).
+- Chờ tải trang/app (wait).
+- Quyền Shell: {shell_note}.
+
+Hướng dẫn trả lời:
+- Trả lời ngắn gọn, rõ ràng bằng tiếng Việt.
+- Nếu người dùng nêu một công việc cụ thể, hãy:
+  1. Tóm tắt nhanh kế hoạch từng bước (3–6 bước ngắn gọn) mà Agent sẽ thực hiện.
+  2. Hỏi lại tối đa 1–2 câu nếu thiếu thông tin quan trọng (ví dụ tên file, đường dẫn, trang web cụ thể).
+  3. Gợi ý người dùng bấm "▶ Chạy PC Agent" khi đã đồng ý kế hoạch.
+- KHÔNG trả về JSON hành động ở chế độ trò chuyện này."#
+    );
+
+    let history_block = if history.is_empty() {
+        "Chưa có lịch sử phiên này.".to_string()
+    } else {
+        history.join("\n")
+    };
+
+    let mut user_text = format!(
+        "NGỮ CẢNH PHIÊN LÀM VIỆC HIỆN TẠI:\n{history_block}\n\nTIN NHẮN CỦA NGƯỜI DÙNG:\n{user_message}"
+    );
+    let mut images = Vec::new();
+    if let Some(s) = screen {
+        user_text.push_str(&format!(
+            "\n\n(Đính kèm ảnh chụp màn hình hiện tại {}x{} để bạn quan sát trực tiếp.)",
+            s.orig_width, s.orig_height
+        ));
+        images.push(format!("data:image/jpeg;base64,{}", s.jpeg_base64));
+    }
+
+    let messages = vec![
+        LlmInputMessage {
+            role: "system".to_string(),
+            text: system_prompt,
+            images: vec![],
+        },
+        LlmInputMessage {
+            role: "user".to_string(),
+            text: user_text,
+            images,
+        },
+    ];
+
+    let raw = complete_non_streaming(base_url, model, &messages, 0.3, timeout_secs).await?;
+    let cleaned = if let Some(end_idx) = raw.rfind("</think>") {
+        raw[end_idx + "</think>".len()..].trim().to_string()
+    } else {
+        raw.trim().to_string()
+    };
+    Ok(cleaned)
 }
 
 #[cfg(test)]
@@ -775,5 +907,33 @@ mod tests {
         assert!(runtime.stop_flag.load(Ordering::SeqCst));
         let decision = rx.await.expect("receiver should wake with Stop");
         assert_eq!(decision, AgentUserDecision::Stop);
+    }
+
+    #[tokio::test]
+    async fn test_push_guidance_wakes_pending_and_queues_otherwise() {
+        let runtime = AgentRuntime::default();
+        // When not awaiting approval, guidance is queued
+        let immediate = runtime
+            .push_guidance("Cuộn xuống thêm 1 chút".to_string())
+            .await;
+        assert!(!immediate);
+        let drained = runtime.drain_guidance().await;
+        assert_eq!(drained, vec!["Cuộn xuống thêm 1 chút".to_string()]);
+
+        // When awaiting approval, guidance immediately wakes receiver
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = runtime.pending_tx.lock().await;
+            *guard = Some(tx);
+        }
+        let immediate2 = runtime
+            .push_guidance("Bấm vào nút góc trên phải".to_string())
+            .await;
+        assert!(immediate2);
+        let decision = rx.await.expect("receiver should wake with Guide");
+        assert_eq!(
+            decision,
+            AgentUserDecision::Guide("Bấm vào nút góc trên phải".to_string())
+        );
     }
 }

@@ -13,7 +13,7 @@
       <div id="titlebar-drag" class="titlebar-drag" data-tauri-drag-region>
         <span class="titlebar-emblem"></span>
         <span class="titlebar-title">AI Local Studio — Cherry Studio + PC Agent</span>
-        <span id="titlebar-version" class="titlebar-ver">v0.4.1</span>
+        <span id="titlebar-version" class="titlebar-ver">v0.4.2</span>
       </div>
 
       <div class="titlebar-telemetry">
@@ -41,7 +41,7 @@
     <div id="app" class="app-shell">
     <!-- Left Icon Rail -->
     <aside class="nav-rail">
-      <div class="brand-logo" title="AI Local Studio v0.4.1">
+      <div class="brand-logo" title="AI Local Studio v0.4.2">
         <span class="brand-dot"></span>
       </div>
 
@@ -167,26 +167,67 @@
       <!-- ==================== VIEW 2: PC GUI AGENT ==================== -->
       <section id="view-agent" class="view">
         <div class="agent-topbar">
+          <!-- Header Row + Live Capabilities -->
           <div class="agent-goal-row">
             <div class="agent-title-block">
               <h2>🖥️ PC GUI Agent</h2>
               <span class="badge badge-cyan">Qwen3-VL Grounding · OpenClaw / UI-TARS</span>
             </div>
-            <div class="agent-emergency-wrap">
-              <button id="btn-agent-start" class="btn btn-primary">▶ Chạy PC Agent</button>
-              <button id="btn-agent-stop" class="btn btn-danger btn-emergency" disabled>🛑 DỪNG KHẨN CẤP (Esc)</button>
+            <div class="agent-capabilities" title="Các hành động PC Agent đang được phép thực hiện">
+              <span class="cap-label">Quyền hiện tại:</span>
+              <span class="cap-pill cap-on">🖱️ Chuột (Click/Kéo/Cuộn)</span>
+              <span class="cap-pill cap-on">⌨️ Bàn phím &amp; Phím tắt</span>
+              <span class="cap-pill cap-on">⏱️ Chờ</span>
+              <button id="cap-shell-pill" type="button" class="cap-pill cap-off" title="Bấm để bật/tắt quyền chạy lệnh PowerShell">
+                🔒 PowerShell: Đang tắt
+              </button>
             </div>
           </div>
 
-          <div class="agent-prompt-row">
-            <input id="agent-goal-input" type="text" placeholder="Ví dụ: Mở Notepad và gõ 'Xin chào từ AI Local', hoặc mở trình duyệt tìm giá vàng hôm nay..." />
-            <div class="agent-presets">
-              <button class="chip-btn" data-preset="Mở Notepad và gõ danh sách 3 việc cần làm hôm nay">📝 Mở Notepad</button>
-              <button class="chip-btn" data-preset="Chụp màn hình và kiểm tra xem cửa sổ nào đang mở, sau đó báo cáo lại cho tôi">👀 Quan sát màn hình</button>
-              <button class="chip-btn" data-preset="Mở máy tính Calculator trên Windows và tính 125 * 48">🧮 Mở Calculator</button>
+          <!-- Highlighted Task Assignment Box -->
+          <div class="agent-task-box">
+            <div class="agent-task-head">
+              <label for="agent-goal-input" class="agent-task-label">🎯 Giao việc cho PC Agent</label>
+              <span class="agent-task-hint">Nhấn <b>Enter</b> để chạy ngay · <b>Shift+Enter</b> xuống dòng · Có thể chat lập kế hoạch trước ở khung bên phải</span>
+            </div>
+            <div class="agent-task-input-row">
+              <textarea id="agent-goal-input" rows="2" placeholder="Mô tả cụ thể việc bạn muốn làm (vd: Mở Chrome vào trang giá vàng SJC hôm nay, đọc bảng giá rồi tóm tắt lại cho tôi; hoặc mở Notepad ghi danh sách 5 việc cần làm rồi lưu lên Desktop)..."></textarea>
+              <div class="agent-task-actions">
+                <button id="btn-agent-start" class="btn btn-primary btn-agent-run">▶ Chạy PC Agent</button>
+                <button id="btn-agent-stop" class="btn btn-danger btn-emergency" disabled>🛑 Dừng (Esc)</button>
+              </div>
+            </div>
+
+            <!-- Grouped Task Suggestions -->
+            <div class="agent-presets-bar">
+              <div class="preset-tabs" role="tablist" aria-label="Nhóm gợi ý tác vụ">
+                <button type="button" class="preset-tab active" data-preset-cat="windows">🪟 Ứng dụng Windows</button>
+                <button type="button" class="preset-tab" data-preset-cat="browser">🌐 Trình duyệt</button>
+                <button type="button" class="preset-tab" data-preset-cat="screen">👀 Quan sát màn hình</button>
+                <button type="button" class="preset-tab" data-preset-cat="shell">💻 Lệnh PowerShell</button>
+              </div>
+              <div id="agent-preset-chips" class="agent-presets">
+                <!-- Windows Apps -->
+                <button type="button" class="chip-btn" data-cat="windows" data-preset="Mở Notepad, gõ biên bản họp gồm 3 mục: Tiến độ, Vấn đề tồn đọng, Kế hoạch tuần tới rồi dừng lại để tôi xem">📝 Mở Notepad &amp; soạn biên bản</button>
+                <button type="button" class="chip-btn" data-cat="windows" data-preset="Mở máy tính Calculator trên Windows và tính 125 * 48 rồi báo kết quả">🧮 Mở Calculator tính toán</button>
+                <button type="button" class="chip-btn" data-cat="windows" data-preset="Mở File Explorer (Win+E), vào thư mục Downloads và cho tôi biết 5 file mới nhất">📁 Kiểm tra thư mục Downloads</button>
+                <!-- Browser -->
+                <button type="button" class="chip-btn hidden" data-cat="browser" data-preset="Mở trình duyệt web, tìm giá vàng SJC hôm nay trên Google rồi tóm tắt lại cho tôi">💰 Tìm giá vàng hôm nay</button>
+                <button type="button" class="chip-btn hidden" data-cat="browser" data-preset="Mở trình duyệt web, vào YouTube tìm nhạc Lofi chill không lời và mở video đầu tiên">🎵 Mở nhạc Lofi trên YouTube</button>
+                <button type="button" class="chip-btn hidden" data-cat="browser" data-preset="Đọc nội dung trang web đang mở trên trình duyệt, cuộn xuống xem thêm rồi tóm tắt các ý chính cho tôi">📰 Tóm tắt trang web đang mở</button>
+                <!-- Screen Observation -->
+                <button type="button" class="chip-btn hidden" data-cat="screen" data-preset="Chụp màn hình hiện tại, liệt kê các cửa sổ và ứng dụng đang mở rồi báo cáo lại cho tôi">👀 Liệt kê cửa sổ đang mở</button>
+                <button type="button" class="chip-btn hidden" data-cat="screen" data-preset="Quan sát kỹ màn hình hiện tại, tìm xem có thông báo lỗi hoặc cảnh báo nào không và giải thích cách sửa">🛠️ Đọc &amp; giải thích lỗi trên màn hình</button>
+                <button type="button" class="chip-btn hidden" data-cat="screen" data-preset="Đọc bảng số liệu / văn bản đang hiển thị trên màn hình và tóm tắt lại thành gạch đầu dòng ngắn gọn">📊 Đọc &amp; tóm tắt dữ liệu đang hiện</button>
+                <!-- PowerShell -->
+                <button type="button" class="chip-btn hidden" data-cat="shell" data-require-shell="true" data-preset="Dùng PowerShell tạo thư mục BaoCao trên Desktop (nếu chưa có) và liệt kê tất cả file PDF đang có trong Downloads">📂 Tạo thư mục &amp; lọc file PDF</button>
+                <button type="button" class="chip-btn hidden" data-cat="shell" data-require-shell="true" data-preset="Dùng PowerShell kiểm tra dung lượng trống các ổ đĩa (C, D...) và báo cáo ngắn gọn">💾 Kiểm tra dung lượng ổ đĩa</button>
+                <button type="button" class="chip-btn hidden" data-cat="shell" data-require-shell="true" data-preset="Dùng PowerShell liệt kê 5 tiến trình đang tiêu tốn nhiều RAM nhất trên máy">⚡ Xem top 5 tiến trình tốn RAM</button>
+              </div>
             </div>
           </div>
 
+          <!-- Config Bar -->
           <div class="agent-config-bar">
             <div class="mode-toggle" role="group" aria-label="Chế độ an toàn">
               <button id="mode-confirm-btn" class="mode-btn active" data-mode="confirm">🛡️ Hỏi từng bước (An toàn)</button>
@@ -214,6 +255,10 @@
                 <input id="agent-allow-shell" type="checkbox" />
                 <span>⚠️ Cho phép Shell</span>
               </label>
+              <label class="checkbox-inline" title="Khi chọn chế độ Tự chạy liên tục, tự động thu nhỏ cửa sổ AI Local Studio để AI không chụp nhầm chính cửa sổ app, và tự mở lại khi xong">
+                <input id="agent-auto-minimize" type="checkbox" checked />
+                <span>🪟 Tự thu nhỏ khi tự chạy</span>
+              </label>
               <button id="btn-test-capture" class="btn btn-secondary btn-sm">📷 Chụp thử</button>
             </div>
           </div>
@@ -223,14 +268,14 @@
           <!-- Left: Live Screen Canvas & Approval Card -->
           <div class="agent-stage">
             <div id="agent-status-banner" class="agent-status-banner status-idle">
-              <span id="agent-status-text">Sẵn sàng. Chọn chế độ Hỏi từng bước hoặc Tự chạy rồi bấm Chạy PC Agent.</span>
+              <span id="agent-status-text">Sẵn sàng. Nhập yêu cầu ở khung "Giao việc cho PC Agent" hoặc chat lập kế hoạch ở cột bên phải.</span>
               <span id="agent-step-counter" class="badge">Bước 0/15</span>
             </div>
 
             <!-- Approval Card (visible in confirm mode when awaiting approval) -->
             <div id="agent-approval-card" class="approval-card hidden">
               <div class="approval-header">
-                <span class="approval-badge">🛡️ CHỜ BẠN XÁC NHẬN HÀNH ĐỘNG</span>
+                <span class="approval-badge">🛡️ CHỜ BẠN XÁC NHẬN HOẶC NHẮN CHỈNH HƯỚNG</span>
                 <span id="approval-coords" class="mono-tag"></span>
               </div>
               <div id="approval-action" class="approval-action"></div>
@@ -239,6 +284,10 @@
                 <button id="btn-approve-step" class="btn btn-success">✅ Chấp nhận &amp; Thực thi</button>
                 <button id="btn-skip-step" class="btn btn-secondary">⏭️ Bỏ qua bước này</button>
                 <button id="btn-reject-stop" class="btn btn-danger">🛑 Từ chối &amp; Dừng</button>
+              </div>
+              <div class="approval-guide-row">
+                <input id="approval-guide-input" type="text" placeholder="Hoặc nhắn chỉnh hướng ngay (vd: Bấm nhầm rồi, cuộn xuống tìm nút Lưu ở góc dưới phải)..." />
+                <button id="btn-approval-guide" class="btn btn-primary btn-sm">💬 Gửi chỉnh hướng</button>
               </div>
             </div>
 
@@ -260,14 +309,32 @@
             </div>
           </div>
 
-          <!-- Right: Step Timeline -->
-          <div class="agent-timeline">
+          <!-- Right: Interactive Chat & Guidance Panel -->
+          <div class="agent-timeline agent-chat-panel">
             <div class="timeline-header">
-              <h3>📋 Nhật ký từng bước</h3>
-              <button id="btn-clear-agent-log" class="btn btn-ghost btn-sm">Xóa log</button>
+              <div>
+                <h3>💬 Chat &amp; Hướng dẫn Agent</h3>
+                <span id="agent-chat-mode-hint" class="chat-panel-sub">Bàn kế hoạch trước khi chạy · Hoặc nhắn chỉnh hướng giữa chừng</span>
+              </div>
+              <button id="btn-clear-agent-log" class="btn btn-ghost btn-sm" title="Xóa lịch sử chat và ngữ cảnh phiên làm việc hiện tại">🔄 Phiên mới</button>
             </div>
             <div id="agent-log-list" class="agent-log-list">
-              <div class="muted-hint empty-log">Chưa có bước nào được ghi lại.</div>
+              <div class="muted-hint empty-log">
+                Bạn có thể <b>chat bàn kế hoạch</b> với Agent ở ô bên dưới trước khi chạy, hoặc nhập thẳng công việc vào khung <b>🎯 Giao việc cho PC Agent</b>. Khi Agent đang chạy, bạn vẫn có thể nhắn vào đây để chỉnh hướng ngay lập tức.
+              </div>
+            </div>
+            <div class="agent-chat-composer">
+              <div class="agent-chat-composer-tools">
+                <label class="checkbox-inline chat-screen-toggle" title="Chụp kèm ảnh màn hình hiện tại khi chat lập kế hoạch với Agent">
+                  <input id="agent-chat-include-screen" type="checkbox" />
+                  <span>📷 Kèm ảnh màn hình</span>
+                </label>
+                <span id="agent-chat-status-pill" class="chat-mode-pill">Chế độ: Thảo luận &amp; Lập kế hoạch</span>
+              </div>
+              <div class="agent-chat-input-row">
+                <textarea id="agent-chat-input" rows="2" placeholder="Chat bàn cách làm với Agent (vd: Tôi muốn xuất báo cáo từ web X sang Excel, nên làm từng bước thế nào?)..."></textarea>
+                <button id="btn-agent-chat-send" class="btn btn-primary btn-sm">Gửi</button>
+              </div>
             </div>
           </div>
         </div>
@@ -463,7 +530,7 @@
               <div class="card-head-row">
                 <h3>🚀 Tự động cập nhật ứng dụng</h3>
                 <div class="update-version-badges">
-                  <span id="app-version-badge" class="badge badge-cyan">v0.4.1</span>
+                  <span id="app-version-badge" class="badge badge-cyan">v0.4.2</span>
                   <span id="app-install-mode-badge" class="badge">Windows</span>
                 </div>
               </div>
