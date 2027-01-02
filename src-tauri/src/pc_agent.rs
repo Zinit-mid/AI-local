@@ -2,7 +2,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::DynamicImage;
+use image::{DynamicImage, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Cursor;
@@ -10,9 +10,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex};
-use xcap::Monitor;
+use xcap::{Monitor, Window};
 
 use crate::llm::{complete_non_streaming, LlmInputMessage};
+use crate::mcp::{format_mcp_tools_for_prompt, McpToolInfo};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorInfo {
@@ -26,6 +27,31 @@ pub struct MonitorInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub id: u32,
+    pub pid: u32,
+    pub app_name: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiElement {
+    pub id: usize,
+    pub name: String,
+    pub control_type: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub center_x: i32,
+    pub center_y: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapturedScreen {
     pub monitor_index: usize,
     pub orig_width: u32,
@@ -35,21 +61,29 @@ pub struct CapturedScreen {
     pub scaled_width: u32,
     pub scaled_height: u32,
     pub jpeg_base64: String,
+    #[serde(default)]
+    pub target_window_title: Option<String>,
+    #[serde(default)]
+    pub ui_elements: Vec<UiElement>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlannedAction {
     pub thought: String,
-    pub action: String, // click | double_click | right_click | move | drag | type | hotkey | scroll | shell | wait | done | fail
+    pub action: String, // click | click_element | double_click | right_click | move | drag | type | hotkey | scroll | shell | mcp_tool | wait | done | fail
     pub x: Option<f64>,
     pub y: Option<f64>,
     pub to_x: Option<f64>,
     pub to_y: Option<f64>,
+    pub element_id: Option<usize>,
     pub text: Option<String>,
     pub press_enter: Option<bool>,
     pub keys: Option<Vec<String>>,
     pub delta_y: Option<i32>,
     pub command: Option<String>,
+    pub server: Option<String>,
+    pub tool: Option<String>,
+    pub arguments: Option<Value>,
     pub ms: Option<u64>,
     pub summary: Option<String>,
 }
@@ -57,7 +91,7 @@ pub struct PlannedAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentStepEvent {
     pub step: u32,
-    pub status: String, // "pending" | "executed" | "skipped" | "done" | "error" | "stopped"
+    pub status: String, // "pending" | "executed" | "skipped" | "guided" | "done" | "error" | "stopped"
     pub thought: String,
     pub action_label: String,
     pub planned: Option<PlannedAction>,
@@ -170,6 +204,24 @@ impl AgentRuntime {
     }
 }
 
+pub fn build_playbook_draft_from_history(history: &[String]) -> String {
+    let mut lines = Vec::new();
+    for entry in history {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("=> THÀNH CÔNG")
+            || trimmed.starts_with("[CHỈ DẪN TỪ NGƯỜI DÙNG]")
+            || trimmed.contains("[NGƯỜI DÙNG CHỈNH HƯỚNG]")
+            || trimmed.starts_with("[TRAO ĐỔI - NGƯỜI DÙNG]")
+        {
+            lines.push(format!("- {trimmed}"));
+        }
+    }
+    lines.join("\n")
+}
+
 pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
     let monitors = Monitor::all().map_err(|e| format!("Không thể lấy danh sách màn hình: {e}"))?;
     let mut result = Vec::new();
@@ -193,22 +245,276 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
     Ok(result)
 }
 
-pub fn capture_monitor(monitor_index: usize, max_width: u32) -> Result<CapturedScreen, String> {
-    let monitors = Monitor::all().map_err(|e| format!("Không thể truy cập màn hình: {e}"))?;
-    if monitors.is_empty() {
-        return Err("Không phát hiện màn hình nào để chụp".to_string());
+pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
+    let windows = Window::all().map_err(|e| format!("Không thể lấy danh sách cửa sổ: {e}"))?;
+    let mut result = Vec::new();
+    for w in windows {
+        if w.is_minimized().unwrap_or(false) {
+            continue;
+        }
+        let title = w.title().unwrap_or_default().trim().to_string();
+        if title.is_empty() || title.contains("AI Local Studio") {
+            continue;
+        }
+        let width = w.width().unwrap_or(0);
+        let height = w.height().unwrap_or(0);
+        if width < 140 || height < 90 {
+            continue;
+        }
+        let app_name = w.app_name().unwrap_or_default();
+        result.push(WindowInfo {
+            id: w.id().unwrap_or(0),
+            pid: w.pid().unwrap_or(0),
+            app_name,
+            title,
+            width,
+            height,
+            x: w.x().unwrap_or(0),
+            y: w.y().unwrap_or(0),
+        });
+        if result.len() >= 30 {
+            break;
+        }
     }
-    let idx = monitor_index.min(monitors.len() - 1);
-    let monitor = &monitors[idx];
+    Ok(result)
+}
 
-    let orig_width = monitor.width().unwrap_or(1920);
-    let orig_height = monitor.height().unwrap_or(1080);
-    let origin_x = monitor.x().unwrap_or(0);
-    let origin_y = monitor.y().unwrap_or(0);
+#[cfg(target_os = "windows")]
+pub fn collect_ui_elements(
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+    target_pid: Option<u32>,
+) -> Vec<UiElement> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-    let rgba = monitor
-        .capture_image()
-        .map_err(|e| format!("Lỗi chụp màn hình #{idx}: {e}"))?;
+    let pid_clause = if let Some(pid) = target_pid {
+        format!(
+            "$cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, [int]{pid}); $root = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Children, $cond);"
+        )
+    } else {
+        "$root = [System.Windows.Automation.AutomationElement]::FocusedElement; while ($root -ne $null) { $p = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($root); if ($p -eq $null -or $p.Equals([System.Windows.Automation.AutomationElement]::RootElement)) { break }; $root = $p }".to_string()
+    };
+
+    let ps_script = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+{pid_clause}
+if ($root -eq $null) {{ Write-Output '[]'; exit 0 }}
+$minX = {origin_x}; $minY = {origin_y}; $maxX = {max_x}; $maxY = {max_y}
+$allowed = @('Button','Edit','MenuItem','TabItem','Hyperlink','CheckBox','RadioButton','ComboBox','ListItem','TreeItem','SplitButton')
+$all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+$out = @()
+$idx = 1
+for ($i = 0; $i -lt $all.Count -and $out.Count -lt 42; $i++) {{
+  $el = $all.Item($i)
+  if ($el.Current.IsOffscreen -or -not $el.Current.IsEnabled) {{ continue }}
+  $ct = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.',''
+  if ($allowed -notcontains $ct) {{ continue }}
+  $r = $el.Current.BoundingRectangle
+  if ([double]::IsInfinity($r.X) -or [double]::IsNaN($r.X) -or $r.Width -lt 10 -or $r.Height -lt 10) {{ continue }}
+  $cx = [int][Math]::Round($r.X + $r.Width / 2)
+  $cy = [int][Math]::Round($r.Y + $r.Height / 2)
+  if ($cx -lt $minX -or $cx -gt $maxX -or $cy -lt $minY -or $cy -gt $maxY) {{ continue }}
+  $nm = ($el.Current.Name -replace '\s+',' ').Trim()
+  if ($nm.Length -gt 48) {{ $nm = $nm.Substring(0, 48) }}
+  $out += [PSCustomObject]@{{
+    id = $idx
+    name = $nm
+    control_type = $ct
+    x = [int][Math]::Round($r.X)
+    y = [int][Math]::Round($r.Y)
+    width = [int][Math]::Round($r.Width)
+    height = [int][Math]::Round($r.Height)
+    center_x = $cx
+    center_y = $cy
+  }}
+  $idx++
+}}
+if ($out.Count -eq 0) {{ Write-Output '[]' }} else {{ $out | ConvertTo-Json -Compress -AsArray }}
+"#,
+        pid_clause = pid_clause,
+        origin_x = origin_x,
+        origin_y = origin_y,
+        max_x = origin_x + width as i32,
+        max_y = origin_y + height as i32
+    );
+
+    let Ok(output) = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<UiElement>>(trimmed).unwrap_or_default()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn collect_ui_elements(
+    _origin_x: i32,
+    _origin_y: i32,
+    _width: u32,
+    _height: u32,
+    _target_pid: Option<u32>,
+) -> Vec<UiElement> {
+    Vec::new()
+}
+
+/// Tiny 3x5 bitmap font for digits 0-9 used to draw Set-of-Mark (SoM) badges without external font crates.
+fn digit_glyph_3x5(d: u8) -> [u8; 5] {
+    match d {
+        0 => [0b111, 0b101, 0b101, 0b101, 0b111],
+        1 => [0b010, 0b110, 0b010, 0b010, 0b111],
+        2 => [0b111, 0b001, 0b111, 0b100, 0b111],
+        3 => [0b111, 0b001, 0b111, 0b001, 0b111],
+        4 => [0b101, 0b101, 0b111, 0b001, 0b001],
+        5 => [0b111, 0b100, 0b111, 0b001, 0b111],
+        6 => [0b111, 0b100, 0b111, 0b101, 0b111],
+        7 => [0b111, 0b001, 0b001, 0b010, 0b010],
+        8 => [0b111, 0b101, 0b111, 0b101, 0b111],
+        9 => [0b111, 0b101, 0b111, 0b001, 0b111],
+        _ => [0; 5],
+    }
+}
+
+pub fn draw_som_overlay(
+    img: &mut RgbImage,
+    origin_x: i32,
+    origin_y: i32,
+    orig_width: u32,
+    orig_height: u32,
+    elements: &[UiElement],
+) {
+    let sw = img.width() as f64;
+    let sh = img.height() as f64;
+    let ow = orig_width.max(1) as f64;
+    let oh = orig_height.max(1) as f64;
+    let border_col = Rgb([239, 68, 68]);
+    let badge_bg = Rgb([220, 38, 38]);
+    let text_col = Rgb([255, 255, 255]);
+
+    for el in elements {
+        let rx0 = (((el.x - origin_x) as f64) / ow * sw).round() as i32;
+        let ry0 = (((el.y - origin_y) as f64) / oh * sh).round() as i32;
+        let rx1 = (((el.x + el.width - origin_x) as f64) / ow * sw).round() as i32;
+        let ry1 = (((el.y + el.height - origin_y) as f64) / oh * sh).round() as i32;
+
+        let x0 = rx0.clamp(0, img.width().saturating_sub(1) as i32) as u32;
+        let y0 = ry0.clamp(0, img.height().saturating_sub(1) as i32) as u32;
+        let x1 = rx1.clamp(0, img.width().saturating_sub(1) as i32) as u32;
+        let y1 = ry1.clamp(0, img.height().saturating_sub(1) as i32) as u32;
+
+        // Draw 1px box outline
+        for x in x0..=x1 {
+            img.put_pixel(x, y0, border_col);
+            img.put_pixel(x, y1, border_col);
+        }
+        for y in y0..=y1 {
+            img.put_pixel(x0, y, border_col);
+            img.put_pixel(x1, y, border_col);
+        }
+
+        // Draw numbered badge at top-left (scaled 2x for readability)
+        let label = el.id.to_string();
+        let digits: Vec<u8> = label.bytes().map(|b| b.saturating_sub(b'0')).collect();
+        let scale = 2u32;
+        let pad = 2u32;
+        let badge_w = pad * 2 + (digits.len() as u32) * (3 * scale + 2) - 2;
+        let badge_h = pad * 2 + 5 * scale;
+        let bx = x0.min(img.width().saturating_sub(badge_w + 1));
+        let by = y0.min(img.height().saturating_sub(badge_h + 1));
+
+        for dy in 0..badge_h {
+            for dx in 0..badge_w {
+                if bx + dx < img.width() && by + dy < img.height() {
+                    img.put_pixel(bx + dx, by + dy, badge_bg);
+                }
+            }
+        }
+        for (di, &d) in digits.iter().enumerate() {
+            let glyph = digit_glyph_3x5(d);
+            let gx_base = bx + pad + (di as u32) * (3 * scale + 2);
+            let gy_base = by + pad;
+            for (row_idx, &bits) in glyph.iter().enumerate() {
+                for col_idx in 0..3u32 {
+                    if (bits & (1 << (2 - col_idx))) != 0 {
+                        for sy in 0..scale {
+                            for sx in 0..scale {
+                                let px = gx_base + col_idx * scale + sx;
+                                let py = gy_base + (row_idx as u32) * scale + sy;
+                                if px < img.width() && py < img.height() {
+                                    img.put_pixel(px, py, text_col);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn capture_monitor(monitor_index: usize, max_width: u32) -> Result<CapturedScreen, String> {
+    capture_target(monitor_index, None, max_width, false)
+}
+
+pub fn capture_target(
+    monitor_index: usize,
+    window_id: Option<u32>,
+    max_width: u32,
+    enable_uia: bool,
+) -> Result<CapturedScreen, String> {
+    let (rgba, orig_width, orig_height, origin_x, origin_y, idx, target_window_title, target_pid) =
+        if let Some(wid) = window_id {
+            let windows = Window::all().map_err(|e| format!("Không thể truy cập cửa sổ: {e}"))?;
+            let win = windows
+                .into_iter()
+                .find(|w| w.id().unwrap_or(0) == wid)
+                .ok_or_else(|| {
+                    "Cửa sổ mục tiêu đã đóng hoặc không còn tồn tại. Hãy làm mới danh sách cửa sổ."
+                        .to_string()
+                })?;
+            let ow = win.width().unwrap_or(1280);
+            let oh = win.height().unwrap_or(720);
+            let ox = win.x().unwrap_or(0);
+            let oy = win.y().unwrap_or(0);
+            let title = win.title().unwrap_or_else(|_| format!("Window #{wid}"));
+            let pid = win.pid().ok();
+            let img = win
+                .capture_image()
+                .map_err(|e| format!("Lỗi chụp cửa sổ '{title}': {e}"))?;
+            (img, ow, oh, ox, oy, monitor_index, Some(title), pid)
+        } else {
+            let monitors =
+                Monitor::all().map_err(|e| format!("Không thể truy cập màn hình: {e}"))?;
+            if monitors.is_empty() {
+                return Err("Không phát hiện màn hình nào để chụp".to_string());
+            }
+            let idx = monitor_index.min(monitors.len() - 1);
+            let monitor = &monitors[idx];
+            let ow = monitor.width().unwrap_or(1920);
+            let oh = monitor.height().unwrap_or(1080);
+            let ox = monitor.x().unwrap_or(0);
+            let oy = monitor.y().unwrap_or(0);
+            let img = monitor
+                .capture_image()
+                .map_err(|e| format!("Lỗi chụp màn hình #{idx}: {e}"))?;
+            (img, ow, oh, ox, oy, idx, None, None)
+        };
 
     let dyn_img = DynamicImage::ImageRgba8(rgba);
     let limit = max_width.clamp(640, 1920);
@@ -223,7 +529,17 @@ pub fn capture_monitor(monitor_index: usize, max_width: u32) -> Result<CapturedS
 
     let scaled_width = resized.width();
     let scaled_height = resized.height();
-    let rgb = resized.to_rgb8();
+    let mut rgb = resized.to_rgb8();
+
+    let ui_elements = if enable_uia {
+        let els = collect_ui_elements(origin_x, origin_y, orig_width, orig_height, target_pid);
+        if !els.is_empty() {
+            draw_som_overlay(&mut rgb, origin_x, origin_y, orig_width, orig_height, &els);
+        }
+        els
+    } else {
+        Vec::new()
+    };
 
     let mut jpeg_bytes = Vec::new();
     {
@@ -248,6 +564,8 @@ pub fn capture_monitor(monitor_index: usize, max_width: u32) -> Result<CapturedS
         scaled_width,
         scaled_height,
         jpeg_base64: BASE64.encode(&jpeg_bytes),
+        target_window_title,
+        ui_elements,
     })
 }
 
@@ -263,6 +581,10 @@ pub fn norm_to_percent(norm: f64) -> f64 {
 
 pub fn describe_action(plan: &PlannedAction) -> String {
     match plan.action.as_str() {
+        "click_element" => format!(
+            "Click chính xác phần tử UIA #[{}]",
+            plan.element_id.unwrap_or(0)
+        ),
         "click" => format!(
             "Click chuột trái tại ({:.0}, {:.0})",
             plan.x.unwrap_or(0.0),
@@ -308,6 +630,11 @@ pub fn describe_action(plan: &PlannedAction) -> String {
         ),
         "scroll" => format!("Cuộn chuột delta_y = {}", plan.delta_y.unwrap_or(3)),
         "shell" => format!("Chạy lệnh Shell: {}", plan.command.as_deref().unwrap_or("")),
+        "mcp_tool" => format!(
+            "Gọi MCP [{}]: {}",
+            plan.server.as_deref().unwrap_or("auto"),
+            plan.tool.as_deref().unwrap_or("")
+        ),
         "wait" => format!("Chờ {} ms", plan.ms.unwrap_or(1000)),
         "done" => format!(
             "Hoàn thành: {}",
@@ -344,6 +671,7 @@ pub fn parse_planned_action(raw: &str) -> Result<PlannedAction, String> {
         .to_ascii_lowercase();
 
     let action = match raw_action.as_str() {
+        "click_element" | "click_el" | "click_id" | "element" => "click_element".to_string(),
         "left_click" | "click" => "click".to_string(),
         "double_click" | "dblclick" => "double_click".to_string(),
         "right_click" => "right_click".to_string(),
@@ -353,6 +681,7 @@ pub fn parse_planned_action(raw: &str) -> Result<PlannedAction, String> {
         "hotkey" | "key" | "press" => "hotkey".to_string(),
         "scroll" => "scroll".to_string(),
         "shell" | "cmd" | "powershell" => "shell".to_string(),
+        "mcp" | "mcp_tool" | "call_tool" | "tool" => "mcp_tool".to_string(),
         "wait" | "sleep" => "wait".to_string(),
         "done" | "finish" | "finished" => "done".to_string(),
         "fail" | "error" | "abort" => "fail".to_string(),
@@ -374,6 +703,12 @@ pub fn parse_planned_action(raw: &str) -> Result<PlannedAction, String> {
 
     let to_x = v.get("to_x").and_then(|n| n.as_f64());
     let to_y = v.get("to_y").and_then(|n| n.as_f64());
+
+    let element_id = v
+        .get("element_id")
+        .or_else(|| v.get("id"))
+        .and_then(|n| n.as_u64())
+        .map(|n| n as usize);
 
     // Support keys as array ["ctrl", "c"] or string "ctrl+c"
     let keys = if let Some(arr) = v.get("keys").and_then(|k| k.as_array()) {
@@ -415,6 +750,7 @@ pub fn parse_planned_action(raw: &str) -> Result<PlannedAction, String> {
         y,
         to_x,
         to_y,
+        element_id,
         text: v.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()),
         press_enter: v.get("press_enter").and_then(|b| b.as_bool()),
         keys,
@@ -427,6 +763,16 @@ pub fn parse_planned_action(raw: &str) -> Result<PlannedAction, String> {
             .get("command")
             .and_then(|c| c.as_str())
             .map(|s| s.to_string()),
+        server: v
+            .get("server")
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string()),
+        tool: v
+            .get("tool")
+            .or_else(|| v.get("tool_name"))
+            .and_then(|t| t.as_str())
+            .map(|s| s.to_string()),
+        arguments: v.get("arguments").or_else(|| v.get("args")).cloned(),
         ms: v.get("ms").and_then(|n| n.as_u64()),
         summary: v
             .get("summary")
@@ -572,6 +918,25 @@ pub fn execute_planned_action(
         .map_err(|e| format!("Không thể khởi tạo điều khiển chuột/bàn phím (enigo): {e}"))?;
 
     match plan.action.as_str() {
+        "click_element" => {
+            let eid = plan.element_id.ok_or("Thiếu element_id cho click_element")?;
+            let el = screen
+                .ui_elements
+                .iter()
+                .find(|e| e.id == eid)
+                .ok_or_else(|| format!("Không tìm thấy phần tử UIA #[{eid}] trên màn hình hiện tại"))?;
+            enigo
+                .move_mouse(el.center_x, el.center_y, Coordinate::Abs)
+                .map_err(|e| format!("Lỗi di chuyển chuột tới phần tử #[{eid}]: {e}"))?;
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            enigo
+                .button(Button::Left, Direction::Click)
+                .map_err(|e| format!("Lỗi click phần tử #[{eid}]: {e}"))?;
+            Ok(format!(
+                "Đã click chính xác phần tử #[{eid}] {} \"{}\" tại ({}, {})",
+                el.control_type, el.name, el.center_x, el.center_y
+            ))
+        }
         "click" | "double_click" | "right_click" | "move" => {
             let nx = plan.x.ok_or("Thiếu tọa độ x")?;
             let ny = plan.y.ok_or("Thiếu tọa độ y")?;
@@ -707,6 +1072,7 @@ pub fn execute_planned_action(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn request_next_agent_action(
     base_url: &str,
     model: &str,
@@ -717,6 +1083,8 @@ pub async fn request_next_agent_action(
     history: &[String],
     screen: &CapturedScreen,
     allow_shell: bool,
+    mcp_tools: &[McpToolInfo],
+    playbook_instructions: Option<&str>,
 ) -> Result<PlannedAction, String> {
     let os_name = std::env::consts::OS;
     let shell_clause = if allow_shell {
@@ -725,16 +1093,35 @@ pub async fn request_next_agent_action(
         "(KHÔNG dùng action 'shell' vì người dùng đang tắt quyền Shell)"
     };
 
+    let uia_clause = if !screen.ui_elements.is_empty() {
+        r#"- {"thought":"...","action":"click_element","element_id":3}  (ƯU TIÊN DÙNG khi nút có gắn số đỏ trên ảnh — chính xác 100%)"#
+    } else {
+        ""
+    };
+
+    let mcp_block = format_mcp_tools_for_prompt(mcp_tools);
+    let mcp_clause = if !mcp_block.is_empty() {
+        format!(
+            r#"- {{"thought":"...","action":"mcp_tool","server":"tên_server","tool":"tên_tool","arguments":{{...}}}}
+
+CÔNG CỤ MCP ĐANG KẾT NỐI (ưu tiên dùng khi thao tác web/file thay vì click tay):
+{mcp_block}"#
+        )
+    } else {
+        String::new()
+    };
+
     let system_prompt = format!(
-        r#"Bạn là PC GUI Agent (kết hợp UI-TARS / OpenClaw) điều khiển máy tính hệ điều hành {os_name}.
+        r#"Bạn là PC GUI Agent (kết hợp UI-TARS / OpenClaw / Windows UIA / MCP) điều khiển máy tính hệ điều hành {os_name}.
 Quan sát ảnh chụp màn hình hiện tại và chọn ĐÚNG 1 hành động tiếp theo để hoàn thành mục tiêu của người dùng.
 
 QUY TẮC TỌA ĐỘ & CHỈ DẪN:
-- Tất cả tọa độ x, y PHẢI dùng hệ quy chuẩn chuẩn hóa từ 0 đến 1000 (0,0 là góc trên trái; 1000,1000 là góc dưới phải của ảnh màn hình).
-- Phải nhắm chính xác vào tâm nút bấm / ô nhập liệu nhìn thấy trong ảnh.
-- ƯU TIÊN TUYỆT ĐỐI mọi dòng `[CHỈ DẪN TỪ NGƯỜI DÙNG]`, `[NGƯỜI DÙNG CHỈNH HƯỚNG]`, hoặc kế hoạch đã thống nhất trong lịch sử. Nếu người dùng bảo không làm một thao tác hoặc chỉ rõ vị trí/cách làm khác, PHẢI làm theo ngay.
+- Nếu ảnh có gắn nhãn số đỏ (Windows UIA Set-of-Mark) và nút bạn cần bấm có trong danh sách PHẦN TỬ UIA bên dưới, HÃY ƯU TIÊN dùng `"action":"click_element","element_id":<số>` để bấm chính xác 100%.
+- Nếu không có nhãn số phù hợp, dùng tọa độ chuẩn hóa x, y từ 0 đến 1000 (0,0 là góc trên trái; 1000,1000 là góc dưới phải của ảnh).
+- ƯU TIÊN TUYỆT ĐỐI mọi dòng `[QUY TRÌNH MẪU ĐÃ DẠY]`, `[CHỈ DẪN TỪ NGƯỜI DÙNG]`, `[NGƯỜI DÙNG CHỈNH HƯỚNG]` trong ngữ cảnh.
 
 CHỈ TRẢ VỀ ĐÚNG 1 ĐỐI TƯỢNG JSON DUY NHẤT (không bọc text thừa), chọn 1 trong các mẫu sau:
+{uia_clause}
 - {{"thought":"Lý do ngắn gọn bằng tiếng Việt","action":"click","x":500,"y":300}}
 - {{"thought":"...","action":"double_click","x":500,"y":300}}
 - {{"thought":"...","action":"right_click","x":500,"y":300}}
@@ -744,6 +1131,7 @@ CHỈ TRẢ VỀ ĐÚNG 1 ĐỐI TƯỢNG JSON DUY NHẤT (không bọc text th�
 - {{"thought":"...","action":"scroll","x":500,"y":500,"delta_y":5}}
 - {{"thought":"...","action":"wait","ms":1200}}
 {shell_clause}
+{mcp_clause}
 - {{"thought":"Đã hoàn thành mục tiêu","action":"done","summary":"Tóm tắt kết quả ngắn gọn"}}
 - {{"thought":"Không thể thực hiện vì...","action":"fail","summary":"Lý do cụ thể"}}"#
     );
@@ -754,9 +1142,34 @@ CHỈ TRẢ VỀ ĐÚNG 1 ĐỐI TƯỢNG JSON DUY NHẤT (không bọc text th�
         history.join("\n")
     };
 
+    let playbook_section = playbook_instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\n[QUY TRÌNH MẪU ĐÃ DẠY — HÃY BÁM SÁT CÁC BƯỚC NÀY]:\n{s}\n"))
+        .unwrap_or_default();
+
+    let uia_section = if screen.ui_elements.is_empty() {
+        String::new()
+    } else {
+        let lines: Vec<String> = screen
+            .ui_elements
+            .iter()
+            .map(|e| format!("[{}] {} \"{}\"", e.id, e.control_type, e.name))
+            .collect();
+        format!(
+            "\nDANH SÁCH PHẦN TỬ UIA ĐƯỢC ĐÁNH SỐ ĐỎ TRÊN ẢNH:\n{}\n",
+            lines.join("\n")
+        )
+    };
+
+    let target_label = screen
+        .target_window_title
+        .as_deref()
+        .map(|t| format!("CỬA SỔ MỤC TIÊU: {t} ({}x{})", screen.orig_width, screen.orig_height))
+        .unwrap_or_else(|| format!("MÀN HÌNH THỰC: {}x{}", screen.orig_width, screen.orig_height));
+
     let user_text = format!(
-        "MỤC TIÊU: {goal}\nBƯỚC HIỆN TẠI: {step}/{max_steps}\nĐỘ PHÂN GIẢI MÀN HÌNH THỰC: {}x{}\nLỊCH SỬ CÁC BƯỚC & HƯỚNG DẪN:\n{history_block}\n\nHãy nhìn ảnh màn hình hiện tại và trả về JSON cho hành động tiếp theo.",
-        screen.orig_width, screen.orig_height
+        "MỤC TIÊU: {goal}\nBƯỚC HIỆN TẠI: {step}/{max_steps}\n{target_label}{playbook_section}{uia_section}\nLỊCH SỬ CÁC BƯỚC & HƯỚNG DẪN:\n{history_block}\n\nHãy nhìn ảnh màn hình hiện tại và trả về JSON cho hành động tiếp theo."
     );
 
     let messages = vec![
@@ -798,10 +1211,11 @@ pub async fn chat_with_pc_agent(
 Người dùng đang trao đổi trực tiếp với bạn để giao việc cụ thể, thống nhất cách làm, hoặc hỏi về màn hình hiện tại TRƯỚC hoặc GIỮA các lần chạy Agent.
 
 Khả năng hiện có của PC Agent:
-- Chuột: click, double-click, click phải, di chuyển, kéo thả, cuộn trang.
+- Chuột & UIA Set-of-Mark: click chính xác theo phần tử Windows hoặc tọa độ, double-click, click phải, kéo thả, cuộn trang.
 - Bàn phím: gõ văn bản, tổ hợp phím (Win+R, Ctrl+L, Ctrl+C, Alt+Tab...).
 - Chờ tải trang/app (wait).
 - Quyền Shell: {shell_note}.
+- Có thể gọi các MCP Tools (Playwright, Filesystem...) nếu người dùng đã kết nối trong Cài đặt.
 
 Hướng dẫn trả lời:
 - Trả lời ngắn gọn, rõ ràng bằng tiếng Việt.
@@ -858,14 +1272,11 @@ mod tests {
 
     #[test]
     fn test_norm_to_screen_mapping() {
-        // 1920x1080 primary monitor at (0, 0)
         assert_eq!(norm_to_screen(500.0, 0, 1920), 960);
         assert_eq!(norm_to_screen(500.0, 0, 1080), 540);
         assert_eq!(norm_to_screen(0.0, 0, 1920), 0);
         assert_eq!(norm_to_screen(1000.0, 0, 1920), 1920);
-        // Secondary monitor offset at x = 1920
         assert_eq!(norm_to_screen(250.0, 1920, 1920), 2400);
-        // Out of bounds clamped cleanly
         assert_eq!(norm_to_screen(1400.0, 0, 1920), 1920);
         assert_eq!(norm_to_screen(-50.0, 0, 1920), 0);
     }
@@ -885,6 +1296,51 @@ mod tests {
         assert_eq!(parsed.x, Some(482.0));
         assert_eq!(parsed.y, Some(68.0));
         assert!(parsed.thought.contains("thanh địa chỉ"));
+    }
+
+    #[test]
+    fn test_parse_click_element_and_mcp_tool() {
+        let raw_el = r#"{"thought":"Bấm nút Lưu số 4","action":"click_element","element_id":4}"#;
+        let el_plan = parse_planned_action(raw_el).expect("parse click_element");
+        assert_eq!(el_plan.action, "click_element");
+        assert_eq!(el_plan.element_id, Some(4));
+
+        let raw_mcp = r#"{"thought":"Mở trang web qua Playwright","action":"mcp_tool","server":"playwright","tool":"browser_navigate","arguments":{"url":"https://example.com"}}"#;
+        let mcp_plan = parse_planned_action(raw_mcp).expect("parse mcp_tool");
+        assert_eq!(mcp_plan.action, "mcp_tool");
+        assert_eq!(mcp_plan.server.as_deref(), Some("playwright"));
+        assert_eq!(mcp_plan.tool.as_deref(), Some("browser_navigate"));
+        assert!(mcp_plan.arguments.is_some());
+    }
+
+    #[test]
+    fn test_playbook_draft_and_som_overlay() {
+        let hist = vec![
+            "[MỤC TIÊU MỚI]: Xuất báo cáo".to_string(),
+            "Bước 1: Click => LỖI (bấm trượt)".to_string(),
+            "[NGƯỜI DÙNG CHỈNH HƯỚNG] Bấm nút góc trên phải".to_string(),
+            "Bước 2: Click chính xác phần tử UIA #[3] => THÀNH CÔNG (ok)".to_string(),
+        ];
+        let draft = build_playbook_draft_from_history(&hist);
+        assert!(draft.contains("CHỈNH HƯỚNG"));
+        assert!(draft.contains("THÀNH CÔNG"));
+        assert!(!draft.contains("bấm trượt"));
+
+        let mut img = RgbImage::new(200, 120);
+        let els = vec![UiElement {
+            id: 12,
+            name: "Lưu".into(),
+            control_type: "Button".into(),
+            x: 20,
+            y: 20,
+            width: 60,
+            height: 24,
+            center_x: 50,
+            center_y: 32,
+        }];
+        draw_som_overlay(&mut img, 0, 0, 200, 120, &els);
+        // Verify red border pixel was drawn at top-left of element
+        assert_eq!(*img.get_pixel(20, 20), Rgb([220, 38, 38]));
     }
 
     #[test]
@@ -912,7 +1368,6 @@ mod tests {
     #[tokio::test]
     async fn test_push_guidance_wakes_pending_and_queues_otherwise() {
         let runtime = AgentRuntime::default();
-        // When not awaiting approval, guidance is queued
         let immediate = runtime
             .push_guidance("Cuộn xuống thêm 1 chút".to_string())
             .await;
@@ -920,7 +1375,6 @@ mod tests {
         let drained = runtime.drain_guidance().await;
         assert_eq!(drained, vec!["Cuộn xuống thêm 1 chút".to_string()]);
 
-        // When awaiting approval, guidance immediately wakes receiver
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = runtime.pending_tx.lock().await;

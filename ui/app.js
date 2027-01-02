@@ -16,12 +16,16 @@ const state = {
   streamingText: "",
   // PC Agent
   monitors: [],
+  windows: [],
+  playbooks: [],
+  mcpServers: [],
+  mcpToolCount: 0,
   agentMode: "confirm",
   agentRunning: false,
   agentChatBusy: false,
   agentFeed: [], // chronological mix of { type: 'chat' | 'step', ... }
   // Auto-Updater
-  appInfo: { version: "0.4.2", install_mode: "portable" },
+  appInfo: { version: "0.4.3", install_mode: "portable" },
   pendingUpdate: null,
   isUpdating: false,
   vramTimer: null,
@@ -36,6 +40,7 @@ async function init() {
   bindNavigation();
   bindChatEvents();
   bindAgentEvents();
+  bindMcpEvents();
   bindAssistantEvents();
   bindSettingsEvents();
   bindUpdateEvents();
@@ -56,6 +61,9 @@ async function init() {
     loadConversations(),
     refreshOllama(false),
     loadMonitors(),
+    loadWindows(),
+    loadAgentPlaybooks(),
+    loadMcpServers(),
   ]);
 
   startVramMonitor();
@@ -746,18 +754,70 @@ async function loadMonitors() {
   }
 }
 
+async function loadWindows() {
+  const sel = $("agent-window-select");
+  if (!sel) return;
+  const prev = sel.value;
+  try {
+    state.windows = await invoke("list_windows");
+    sel.innerHTML = `<option value="">🖥️ Toàn màn hình</option>`;
+    for (const w of state.windows) {
+      const opt = document.createElement("option");
+      opt.value = String(w.id);
+      const label = w.title.length > 42 ? w.title.slice(0, 42) + "…" : w.title;
+      opt.textContent = `🪟 ${label} (${w.width}×${w.height})`;
+      sel.appendChild(opt);
+    }
+    if (prev && [...sel.options].some((o) => o.value === prev)) {
+      sel.value = prev;
+    }
+  } catch (err) {
+    sel.innerHTML = `<option value="">🖥️ Toàn màn hình</option>`;
+  }
+}
+
+function getSelectedWindowId() {
+  const val = $("agent-window-select")?.value;
+  if (!val) return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 function updateAgentCapabilityBadges() {
-  const pill = $("cap-shell-pill");
-  const cb = $("agent-allow-shell");
-  if (!pill || !cb) return;
-  if (cb.checked) {
-    pill.textContent = "💻 PowerShell: ĐANG BẬT";
-    pill.classList.remove("cap-off");
-    pill.classList.add("cap-warn");
-  } else {
-    pill.textContent = "🔒 PowerShell: Đang tắt";
-    pill.classList.remove("cap-warn");
-    pill.classList.add("cap-off");
+  const shellPill = $("cap-shell-pill");
+  const shellCb = $("agent-allow-shell");
+  if (shellPill && shellCb) {
+    if (shellCb.checked) {
+      shellPill.textContent = "💻 PowerShell: ĐANG BẬT";
+      shellPill.classList.remove("cap-off");
+      shellPill.classList.add("cap-warn");
+    } else {
+      shellPill.textContent = "🔒 PowerShell: Tắt";
+      shellPill.classList.remove("cap-warn");
+      shellPill.classList.add("cap-off");
+    }
+  }
+
+  const uiaPill = $("cap-uia-pill");
+  const uiaCb = $("agent-enable-uia");
+  if (uiaPill && uiaCb) {
+    if (uiaCb.checked) {
+      uiaPill.textContent = "🎯 UIA: BẬT";
+      uiaPill.classList.remove("cap-off");
+      uiaPill.classList.add("cap-on");
+    } else {
+      uiaPill.textContent = "🎯 UIA: Tắt";
+      uiaPill.classList.remove("cap-on");
+      uiaPill.classList.add("cap-off");
+    }
+  }
+
+  const mcpPill = $("cap-mcp-pill");
+  if (mcpPill) {
+    const count = state.mcpToolCount || 0;
+    mcpPill.textContent = `🔌 MCP: ${count} tools`;
+    mcpPill.classList.toggle("cap-on", count > 0);
+    mcpPill.classList.toggle("cap-off", count === 0);
   }
 }
 
@@ -784,16 +844,21 @@ function bindAgentEvents() {
   $("mode-confirm-btn").addEventListener("click", () => setAgentMode("confirm"));
   $("mode-auto-btn").addEventListener("click", () => setAgentMode("auto"));
 
-  // Grouped preset tabs
+  // Grouped preset tabs (including Saved Playbooks)
   document.querySelectorAll(".preset-tab[data-preset-cat]").forEach((tab) => {
     tab.addEventListener("click", () => {
       const cat = tab.dataset.presetCat;
       document.querySelectorAll(".preset-tab[data-preset-cat]").forEach((t) => {
         t.classList.toggle("active", t === tab);
       });
-      document.querySelectorAll("#agent-preset-chips .chip-btn").forEach((chip) => {
-        chip.classList.toggle("hidden", chip.dataset.cat !== cat);
-      });
+      const isPlaybooks = cat === "playbooks";
+      $("agent-playbooks-strip").classList.toggle("hidden", !isPlaybooks);
+      $("agent-preset-chips").classList.toggle("hidden", isPlaybooks);
+      if (!isPlaybooks) {
+        document.querySelectorAll("#agent-preset-chips .chip-btn").forEach((chip) => {
+          chip.classList.toggle("hidden", chip.dataset.cat !== cat);
+        });
+      }
     });
   });
 
@@ -810,15 +875,34 @@ function bindAgentEvents() {
     });
   });
 
-  // Sync Shell capability pill <-> checkbox
+  // Sync Shell / UIA / MCP capability pills
   $("agent-allow-shell").addEventListener("change", updateAgentCapabilityBadges);
-  const capShellPill = $("cap-shell-pill");
-  if (capShellPill) {
-    capShellPill.addEventListener("click", () => {
-      $("agent-allow-shell").checked = !$("agent-allow-shell").checked;
+  $("cap-shell-pill")?.addEventListener("click", () => {
+    $("agent-allow-shell").checked = !$("agent-allow-shell").checked;
+    updateAgentCapabilityBadges();
+  });
+
+  $("agent-enable-uia")?.addEventListener("change", updateAgentCapabilityBadges);
+  $("cap-uia-pill")?.addEventListener("click", () => {
+    const cb = $("agent-enable-uia");
+    if (cb) {
+      cb.checked = !cb.checked;
       updateAgentCapabilityBadges();
-    });
-  }
+    }
+  });
+
+  $("cap-mcp-pill")?.addEventListener("click", () => {
+    switchView("settings");
+    setTimeout(() => {
+      $("settings-mcp-card")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 60);
+  });
+
+  $("btn-refresh-windows")?.addEventListener("click", async () => {
+    await loadWindows();
+    showToast(`Đã quét ${state.windows.length} cửa sổ đang mở.`, "info");
+  });
+
   updateAgentCapabilityBadges();
   updateAgentChatModeUI();
 
@@ -835,15 +919,28 @@ function bindAgentEvents() {
   $("btn-test-capture").addEventListener("click", async () => {
     try {
       const idx = Number($("agent-monitor-select").value || 0);
-      const cap = await invoke("capture_screen_preview", { monitorIndex: idx });
+      const windowId = getSelectedWindowId();
+      const enableUia = Boolean($("agent-enable-uia")?.checked);
+      const cap = await invoke("capture_screen_preview", {
+        monitorIndex: idx,
+        windowId,
+        enableUia,
+      });
       displayAgentScreenshot(cap.jpeg_base64, null, null, null, null);
-      showToast(`Đã chụp màn hình #${cap.monitor_index + 1} (${cap.orig_width}×${cap.orig_height})`, "success");
+      const uiaCount = cap.ui_elements ? cap.ui_elements.length : 0;
+      const targetDesc = cap.target_window_title
+        ? `cửa sổ "${cap.target_window_title}"`
+        : `màn hình #${cap.monitor_index + 1}`;
+      showToast(
+        `Đã chụp ${targetDesc} (${cap.orig_width}×${cap.orig_height})${uiaCount > 0 ? ` · UIA tìm thấy ${uiaCount} nút` : ""}`,
+        "success"
+      );
     } catch (err) {
       showToast(String(err), "error");
     }
   });
 
-  $("btn-agent-start").addEventListener("click", startPcAgentTask);
+  $("btn-agent-start").addEventListener("click", () => startPcAgentTask());
   $("btn-agent-stop").addEventListener("click", triggerEmergencyStop);
 
   $("btn-approve-step").addEventListener("click", () => sendAgentDecision("approve"));
@@ -875,6 +972,15 @@ function bindAgentEvents() {
     }
   });
 
+  // Playbook modal events
+  $("btn-open-save-playbook")?.addEventListener("click", () => openPlaybookModal(null));
+  $("btn-close-playbook-modal")?.addEventListener("click", closePlaybookModal);
+  $("btn-cancel-playbook")?.addEventListener("click", closePlaybookModal);
+  $("btn-save-playbook")?.addEventListener("click", savePlaybookFromModal);
+  $("playbook-modal")?.addEventListener("click", (e) => {
+    if (e.target === $("playbook-modal")) closePlaybookModal();
+  });
+
   // Reset session button
   $("btn-clear-agent-log").addEventListener("click", async () => {
     state.agentFeed = [];
@@ -888,7 +994,272 @@ function bindAgentEvents() {
   });
 }
 
-async function startPcAgentTask() {
+// ==================== PLAYBOOKS (SAVED WORKFLOWS) ====================
+async function loadAgentPlaybooks() {
+  try {
+    state.playbooks = await invoke("list_agent_playbooks");
+    renderAgentPlaybooks();
+  } catch (err) {
+    console.error("loadAgentPlaybooks error:", err);
+  }
+}
+
+function renderAgentPlaybooks() {
+  const strip = $("agent-playbooks-strip");
+  const badge = $("playbook-count-badge");
+  if (!strip) return;
+  if (badge) badge.textContent = String(state.playbooks.length);
+
+  if (state.playbooks.length === 0) {
+    strip.innerHTML = `<span class="muted-hint" style="font-size:12px;">Chưa có quy trình nào. Sau khi dạy Agent làm xong 1 việc, bấm <b>💾 Lưu quy trình</b> để lần sau bấm 1 nút chạy lại!</span>`;
+    return;
+  }
+
+  strip.innerHTML = "";
+  for (const pb of state.playbooks) {
+    const chip = document.createElement("div");
+    chip.className = "playbook-chip";
+    chip.title = `${pb.goal}${pb.instructions ? "\n\nHướng dẫn đã lưu:\n" + pb.instructions : ""}`;
+    chip.innerHTML = `
+      <span class="playbook-chip-name">⭐ ${escapeHtmlSimple(pb.name)}</span>
+      <button type="button" class="playbook-chip-btn run-btn" title="Chạy ngay quy trình này">▶ Chạy</button>
+      <button type="button" class="playbook-chip-btn edit-btn" title="Sửa quy trình">✏️</button>
+      <button type="button" class="playbook-chip-btn del-btn" title="Xóa quy trình">✕</button>
+    `;
+    chip.querySelector(".playbook-chip-name").onclick = () => {
+      $("agent-goal-input").value = pb.goal;
+      $("agent-allow-shell").checked = Boolean(pb.allow_shell);
+      if ($("agent-auto-minimize")) $("agent-auto-minimize").checked = Boolean(pb.auto_minimize);
+      setAgentMode(pb.mode || "confirm");
+      updateAgentCapabilityBadges();
+      $("agent-goal-input").focus();
+      showToast(`Đã nạp quy trình "${pb.name}" vào ô giao việc.`, "info");
+    };
+    chip.querySelector(".run-btn").onclick = () => runAgentPlaybook(pb);
+    chip.querySelector(".edit-btn").onclick = () => openPlaybookModal(pb);
+    chip.querySelector(".del-btn").onclick = () => deleteAgentPlaybook(pb);
+    strip.appendChild(chip);
+  }
+}
+
+async function openPlaybookModal(existingPb = null) {
+  const modal = $("playbook-modal");
+  if (!modal) return;
+  if (existingPb) {
+    $("playbook-modal-title").textContent = "✏️ Chỉnh sửa Quy trình mẫu";
+    $("pb-id").value = existingPb.id;
+    $("pb-name").value = existingPb.name;
+    $("pb-goal").value = existingPb.goal;
+    $("pb-instructions").value = existingPb.instructions || "";
+    $("pb-mode").value = existingPb.mode || "confirm";
+    $("pb-allow-shell").checked = Boolean(existingPb.allow_shell);
+    $("pb-auto-minimize").checked = Boolean(existingPb.auto_minimize);
+  } else {
+    $("playbook-modal-title").textContent = "💾 Lưu thành Quy trình mẫu (Playbook)";
+    $("pb-id").value = "";
+    const curGoal = $("agent-goal-input").value.trim();
+    $("pb-name").value = curGoal ? curGoal.slice(0, 40) : "";
+    $("pb-goal").value = curGoal;
+    $("pb-mode").value = state.agentMode || "confirm";
+    $("pb-allow-shell").checked = Boolean($("agent-allow-shell").checked);
+    $("pb-auto-minimize").checked = Boolean($("agent-auto-minimize")?.checked);
+    try {
+      const draft = await invoke("get_agent_playbook_draft");
+      $("pb-instructions").value = draft || "";
+    } catch {
+      $("pb-instructions").value = "";
+    }
+  }
+  modal.classList.remove("hidden");
+  $("pb-name").focus();
+}
+
+function closePlaybookModal() {
+  $("playbook-modal")?.classList.add("hidden");
+}
+
+async function savePlaybookFromModal() {
+  const id = $("pb-id").value.trim() || null;
+  const name = $("pb-name").value.trim();
+  const goal = $("pb-goal").value.trim();
+  const instructions = $("pb-instructions").value.trim();
+  const mode = $("pb-mode").value || "confirm";
+  const allowShell = Boolean($("pb-allow-shell").checked);
+  const autoMinimize = Boolean($("pb-auto-minimize").checked);
+
+  if (!name || !goal) {
+    showToast("Hãy nhập đầy đủ Tên quy trình và Mục tiêu công việc.", "error");
+    return;
+  }
+  try {
+    await invoke("save_agent_playbook", {
+      id,
+      name,
+      goal,
+      instructions,
+      allowShell,
+      mode,
+      autoMinimize,
+    });
+    closePlaybookModal();
+    await loadAgentPlaybooks();
+    showToast(`💾 Đã lưu quy trình "${name}"! Lần sau chỉ cần bấm ▶ Chạy.`, "success");
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+}
+
+async function deleteAgentPlaybook(pb) {
+  if (!confirm(`Xóa quy trình "${pb.name}"?`)) return;
+  try {
+    await invoke("delete_agent_playbook", { id: pb.id });
+    await loadAgentPlaybooks();
+    showToast(`Đã xóa quy trình "${pb.name}".`, "info");
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+}
+
+async function runAgentPlaybook(pb) {
+  if (state.agentRunning) {
+    showToast("PC Agent đang chạy tác vụ khác. Hãy dừng trước khi chạy quy trình mới.", "error");
+    return;
+  }
+  $("agent-goal-input").value = pb.goal;
+  $("agent-allow-shell").checked = Boolean(pb.allow_shell);
+  if ($("agent-auto-minimize")) $("agent-auto-minimize").checked = Boolean(pb.auto_minimize);
+  setAgentMode(pb.mode || "confirm");
+  updateAgentCapabilityBadges();
+  await startPcAgentTask(pb.instructions || null, pb.name);
+}
+
+// ==================== MCP SERVERS (SETTINGS) ====================
+function bindMcpEvents() {
+  document.querySelectorAll(".mcp-preset-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const name = btn.dataset.mcpName;
+      const command = btn.dataset.mcpCmd;
+      const args = (btn.dataset.mcpArgs || "").split(/\s+/).filter(Boolean);
+      try {
+        await invoke("save_mcp_server", {
+          id: null,
+          name,
+          command,
+          args,
+          enabled: true,
+        });
+        await loadMcpServers();
+        showToast(`Đã thêm MCP server "${name}". Bấm "🔌 Kết nối" để kích hoạt!`, "success");
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+    });
+  });
+
+  $("btn-add-mcp-server")?.addEventListener("click", async () => {
+    const name = $("mcp-input-name").value.trim();
+    const command = $("mcp-input-cmd").value.trim();
+    const argsRaw = $("mcp-input-args").value.trim();
+    if (!name || !command) {
+      showToast("Hãy nhập Tên và Lệnh chạy MCP server.", "error");
+      return;
+    }
+    const args = argsRaw ? argsRaw.split(/\s+/).filter(Boolean) : [];
+    try {
+      await invoke("save_mcp_server", { id: null, name, command, args, enabled: true });
+      $("mcp-input-name").value = "";
+      $("mcp-input-cmd").value = "";
+      $("mcp-input-args").value = "";
+      await loadMcpServers();
+      showToast(`Đã lưu MCP server "${name}".`, "success");
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+}
+
+async function loadMcpServers() {
+  try {
+    state.mcpServers = await invoke("list_mcp_servers");
+    state.mcpToolCount = state.mcpServers.reduce((acc, s) => acc + (s.connected ? s.tool_count : 0), 0);
+    renderMcpServers();
+    updateAgentCapabilityBadges();
+  } catch (err) {
+    console.error("loadMcpServers error:", err);
+  }
+}
+
+function renderMcpServers() {
+  const list = $("mcp-servers-list");
+  const totalBadge = $("mcp-total-tools-badge");
+  if (totalBadge) {
+    totalBadge.textContent = `${state.mcpToolCount} tools đang kết nối`;
+  }
+  if (!list) return;
+
+  if (state.mcpServers.length === 0) {
+    list.innerHTML = `<div class="muted-hint">Chưa có MCP server nào. Bấm nút Thêm nhanh phía trên (vd: Playwright MCP) để bắt đầu.</div>`;
+    return;
+  }
+
+  list.innerHTML = "";
+  for (const s of state.mcpServers) {
+    const row = document.createElement("div");
+    row.className = "mcp-server-row";
+    const statusBadge = s.connected
+      ? `<span class="badge" style="background:rgba(16,185,129,0.2);color:#6ee7b7;">🟢 Đã kết nối · ${s.tool_count} tools</span>`
+      : `<span class="badge">⚪ Chưa kết nối</span>`;
+    const errHtml = s.last_error
+      ? `<div class="mcp-server-err">⚠️ ${escapeHtmlSimple(s.last_error)}</div>`
+      : "";
+    row.innerHTML = `
+      <div class="mcp-server-info">
+        <div class="mcp-server-title">
+          <span>🔌 ${escapeHtmlSimple(s.name)}</span>
+          ${statusBadge}
+        </div>
+        <div class="mcp-server-cmd">${escapeHtmlSimple(s.command)} ${escapeHtmlSimple((s.args || []).join(" "))}</div>
+        ${errHtml}
+      </div>
+      <div class="mcp-server-actions">
+        <button type="button" class="btn ${s.connected ? "btn-secondary" : "btn-primary"} btn-sm mcp-toggle-btn">
+          ${s.connected ? "⏹ Ngắt" : "🔌 Kết nối"}
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm mcp-del-btn" title="Xóa MCP server">🗑️</button>
+      </div>
+    `;
+    const toggleBtn = row.querySelector(".mcp-toggle-btn");
+    toggleBtn.onclick = async () => {
+      toggleBtn.disabled = true;
+      try {
+        if (s.connected) {
+          await invoke("disconnect_mcp_server", { id: s.id });
+          showToast(`Đã ngắt kết nối MCP "${s.name}".`, "info");
+        } else {
+          toggleBtn.textContent = "⏳ Đang kết nối...";
+          const tools = await invoke("connect_mcp_server", { id: s.id });
+          showToast(`✅ Đã kết nối MCP "${s.name}" (${tools.length} tools sẵn sàng)!`, "success");
+        }
+      } catch (err) {
+        showToast(String(err), "error");
+      } finally {
+        await loadMcpServers();
+      }
+    };
+    row.querySelector(".mcp-del-btn").onclick = async () => {
+      if (!confirm(`Xóa MCP server "${s.name}"?`)) return;
+      try {
+        await invoke("delete_mcp_server", { id: s.id });
+        await loadMcpServers();
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+    };
+    list.appendChild(row);
+  }
+}
+
+async function startPcAgentTask(playbookInstructions = null, playbookName = null) {
   const goal = $("agent-goal-input").value.trim();
   if (!goal) {
     showToast("Hãy nhập mục tiêu bạn muốn PC Agent thực hiện.", "error");
@@ -897,10 +1268,13 @@ async function startPcAgentTask() {
   }
 
   const autoMinimize = Boolean($("agent-auto-minimize")?.checked);
+  const enableUia = Boolean($("agent-enable-uia")?.checked);
+  const windowId = getSelectedWindowId();
+
   state.agentFeed.push({
     type: "chat",
     role: "user",
-    meta: "🎯 Giao việc cho PC Agent",
+    meta: playbookName ? `⭐ Chạy Quy trình: ${playbookName}` : "🎯 Giao việc cho PC Agent",
     text: goal,
   });
   renderAgentLogs();
@@ -916,11 +1290,14 @@ async function startPcAgentTask() {
       mode: state.agentMode,
       model: $("agent-model-select").value || null,
       monitorIndex: Number($("agent-monitor-select").value || 0),
+      windowId,
+      enableUia,
       allowShell: $("agent-allow-shell").checked,
       maxSteps: Number($("agent-max-steps").value || 15),
       stepDelayMs: Number($("agent-delay-ms").value || 900),
       autoMinimize,
       keepHistory: true,
+      playbookInstructions: playbookInstructions || null,
     });
   } catch (err) {
     setAgentRunningUI(false);
@@ -997,6 +1374,7 @@ async function sendAgentChatOrGuidance() {
       message: msg,
       model: $("agent-model-select").value || null,
       monitorIndex: Number($("agent-monitor-select").value || 0),
+      windowId: getSelectedWindowId(),
       includeScreen,
       allowShell: $("agent-allow-shell").checked,
     });
@@ -1007,7 +1385,6 @@ async function sendAgentChatOrGuidance() {
       text: reply,
       markdown: true,
     };
-    // If task box is empty, pre-fill with user's message so clicking Run is 1 click away
     if (!$("agent-goal-input").value.trim()) {
       $("agent-goal-input").value = msg;
     }
@@ -1097,7 +1474,7 @@ function renderAgentLogs() {
   const list = $("agent-log-list");
   list.innerHTML = "";
   if (state.agentFeed.length === 0) {
-    list.innerHTML = `<div class="muted-hint empty-log">Bạn có thể <b>chat bàn kế hoạch</b> với Agent ở ô bên dưới trước khi chạy, hoặc nhập thẳng công việc vào khung <b>🎯 Giao việc cho PC Agent</b>. Khi Agent đang chạy, bạn vẫn có thể nhắn vào đây để chỉnh hướng ngay lập tức.</div>`;
+    list.innerHTML = `<div class="muted-hint empty-log">Bạn có thể <b>chat bàn kế hoạch</b> với Agent ở ô bên dưới trước khi chạy, hoặc nhập thẳng công việc vào khung <b>🎯 Giao việc cho PC Agent</b>. Dạy xong 1 quy trình, bấm <b>💾 Lưu quy trình</b> để lần sau chạy lại chỉ bằng 1 click!</div>`;
     return;
   }
 

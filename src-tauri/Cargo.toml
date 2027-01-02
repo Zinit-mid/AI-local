@@ -1,6 +1,6 @@
 [package]
 name = "ai-local-studio"
-version = "0.4.2"
+version = "0.4.3"
 description = "AI Local Studio - Local AI Workspace (Cherry Studio + PC GUI Agent) powered by Rust & Tauri"
 authors = ["Zinit-mid"]
 edition = "2021"

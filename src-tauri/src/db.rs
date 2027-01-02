@@ -120,6 +120,29 @@ pub struct StoredDocWithChunks {
     pub chunks: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentPlaybook {
+    pub id: String,
+    pub name: String,
+    pub goal: String,
+    pub instructions: String,
+    pub allow_shell: bool,
+    pub mode: String, // "confirm" | "auto"
+    pub auto_minimize: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub enabled: bool,
+    pub created_at: String,
+}
+
 pub struct Database {
     conn: Mutex<Connection>,
 }
@@ -211,6 +234,27 @@ impl Database {
                 chunks_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_playbooks (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                instructions TEXT NOT NULL DEFAULT '',
+                allow_shell INTEGER NOT NULL DEFAULT 0,
+                mode TEXT NOT NULL DEFAULT 'confirm',
+                auto_minimize INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                command TEXT NOT NULL,
+                args_json TEXT NOT NULL DEFAULT '[]',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
@@ -815,6 +859,216 @@ impl Database {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    // ---------------- PC Agent Playbooks ----------------
+
+    pub fn list_agent_playbooks(&self) -> Result<Vec<AgentPlaybook>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, goal, instructions, allow_shell, mode, auto_minimize, created_at, updated_at
+                 FROM agent_playbooks ORDER BY updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AgentPlaybook {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    goal: r.get(2)?,
+                    instructions: r.get(3)?,
+                    allow_shell: r.get::<_, i64>(4)? != 0,
+                    mode: r.get(5)?,
+                    auto_minimize: r.get::<_, i64>(6)? != 0,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(list)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_agent_playbook(
+        &self,
+        id: Option<String>,
+        name: &str,
+        goal: &str,
+        instructions: &str,
+        allow_shell: bool,
+        mode: &str,
+        auto_minimize: bool,
+    ) -> Result<AgentPlaybook, String> {
+        let clean_name = name.trim();
+        let clean_goal = goal.trim();
+        if clean_name.is_empty() {
+            return Err("Tên quy trình không được để trống.".to_string());
+        }
+        if clean_goal.is_empty() {
+            return Err("Mục tiêu quy trình không được để trống.".to_string());
+        }
+        let clean_mode = if mode == "auto" { "auto" } else { "confirm" };
+        let now = Utc::now().to_rfc3339();
+        let pb_id = id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let existing_created: Option<String> = conn
+            .query_row(
+                "SELECT created_at FROM agent_playbooks WHERE id = ?1",
+                params![&pb_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let created_at = existing_created.unwrap_or_else(|| now.clone());
+
+        conn.execute(
+            "INSERT INTO agent_playbooks (id, name, goal, instructions, allow_shell, mode, auto_minimize, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               goal = excluded.goal,
+               instructions = excluded.instructions,
+               allow_shell = excluded.allow_shell,
+               mode = excluded.mode,
+               auto_minimize = excluded.auto_minimize,
+               updated_at = excluded.updated_at",
+            params![
+                &pb_id,
+                clean_name,
+                clean_goal,
+                instructions.trim(),
+                if allow_shell { 1i64 } else { 0i64 },
+                clean_mode,
+                if auto_minimize { 1i64 } else { 0i64 },
+                &created_at,
+                &now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(AgentPlaybook {
+            id: pb_id,
+            name: clean_name.to_string(),
+            goal: clean_goal.to_string(),
+            instructions: instructions.trim().to_string(),
+            allow_shell,
+            mode: clean_mode.to_string(),
+            auto_minimize,
+            created_at,
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_agent_playbook(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM agent_playbooks WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---------------- MCP Servers ----------------
+
+    pub fn list_mcp_servers(&self) -> Result<Vec<McpServerConfig>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, command, args_json, enabled, created_at
+                 FROM mcp_servers ORDER BY created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let args_json: String = r.get(3)?;
+                let args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
+                Ok(McpServerConfig {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    command: r.get(2)?,
+                    args,
+                    enabled: r.get::<_, i64>(4)? != 0,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(list)
+    }
+
+    pub fn save_mcp_server(
+        &self,
+        id: Option<String>,
+        name: &str,
+        command: &str,
+        args: &[String],
+        enabled: bool,
+    ) -> Result<McpServerConfig, String> {
+        let clean_name = name.trim();
+        let clean_cmd = command.trim();
+        if clean_name.is_empty() || clean_cmd.is_empty() {
+            return Err("Tên và lệnh chạy MCP server không được để trống.".to_string());
+        }
+        let srv_id = id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let args_json = serde_json::to_string(args).map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let existing_created: Option<String> = conn
+            .query_row(
+                "SELECT created_at FROM mcp_servers WHERE id = ?1",
+                params![&srv_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let created_at = existing_created.unwrap_or_else(|| now.clone());
+
+        conn.execute(
+            "INSERT INTO mcp_servers (id, name, command, args_json, enabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               command = excluded.command,
+               args_json = excluded.args_json,
+               enabled = excluded.enabled",
+            params![
+                &srv_id,
+                clean_name,
+                clean_cmd,
+                &args_json,
+                if enabled { 1i64 } else { 0i64 },
+                &created_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(McpServerConfig {
+            id: srv_id,
+            name: clean_name.to_string(),
+            command: clean_cmd.to_string(),
+            args: args.to_vec(),
+            enabled,
+            created_at,
+        })
+    }
+
+    pub fn delete_mcp_server(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -864,5 +1118,35 @@ mod tests {
         db.delete_conversation(&conv.id).expect("delete conv");
         assert_eq!(db.list_messages(&conv.id).unwrap().len(), 0);
         assert_eq!(db.list_conversation_docs(&conv.id).unwrap().len(), 0);
+
+        // Playbooks CRUD
+        let pb = db
+            .save_agent_playbook(
+                None,
+                "Xuất báo cáo cuối ngày",
+                "Mở Excel và lưu báo cáo",
+                "Bước 1: Mở file.\nBước 2: Nhấn Ctrl+S.",
+                false,
+                "confirm",
+                true,
+            )
+            .expect("save playbook");
+        assert_eq!(db.list_agent_playbooks().unwrap().len(), 1);
+        db.delete_agent_playbook(&pb.id).expect("delete playbook");
+        assert_eq!(db.list_agent_playbooks().unwrap().len(), 0);
+
+        // MCP Servers CRUD
+        let srv = db
+            .save_mcp_server(
+                None,
+                "playwright",
+                "npx",
+                &["-y".into(), "@playwright/mcp@latest".into()],
+                true,
+            )
+            .expect("save mcp server");
+        assert_eq!(db.list_mcp_servers().unwrap().len(), 1);
+        db.delete_mcp_server(&srv.id).expect("delete mcp server");
+        assert_eq!(db.list_mcp_servers().unwrap().len(), 0);
     }
 }

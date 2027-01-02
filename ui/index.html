@@ -13,7 +13,7 @@
       <div id="titlebar-drag" class="titlebar-drag" data-tauri-drag-region>
         <span class="titlebar-emblem"></span>
         <span class="titlebar-title">AI Local Studio — Cherry Studio + PC Agent</span>
-        <span id="titlebar-version" class="titlebar-ver">v0.4.2</span>
+        <span id="titlebar-version" class="titlebar-ver">v0.4.3</span>
       </div>
 
       <div class="titlebar-telemetry">
@@ -41,7 +41,7 @@
     <div id="app" class="app-shell">
     <!-- Left Icon Rail -->
     <aside class="nav-rail">
-      <div class="brand-logo" title="AI Local Studio v0.4.2">
+      <div class="brand-logo" title="AI Local Studio v0.4.3">
         <span class="brand-dot"></span>
       </div>
 
@@ -171,15 +171,19 @@
           <div class="agent-goal-row">
             <div class="agent-title-block">
               <h2>🖥️ PC GUI Agent</h2>
-              <span class="badge badge-cyan">Qwen3-VL Grounding · OpenClaw / UI-TARS</span>
+              <span class="badge badge-cyan">Qwen3-VL · UIA Set-of-Mark · MCP</span>
             </div>
             <div class="agent-capabilities" title="Các hành động PC Agent đang được phép thực hiện">
               <span class="cap-label">Quyền hiện tại:</span>
-              <span class="cap-pill cap-on">🖱️ Chuột (Click/Kéo/Cuộn)</span>
-              <span class="cap-pill cap-on">⌨️ Bàn phím &amp; Phím tắt</span>
-              <span class="cap-pill cap-on">⏱️ Chờ</span>
+              <span class="cap-pill cap-on">🖱️ Chuột &amp; Phím</span>
+              <button id="cap-uia-pill" type="button" class="cap-pill cap-on" title="Đọc cây giao diện Windows UIA và đánh số đỏ lên nút bấm để click chính xác 100%">
+                🎯 UIA: BẬT
+              </button>
               <button id="cap-shell-pill" type="button" class="cap-pill cap-off" title="Bấm để bật/tắt quyền chạy lệnh PowerShell">
-                🔒 PowerShell: Đang tắt
+                🔒 PowerShell: Tắt
+              </button>
+              <button id="cap-mcp-pill" type="button" class="cap-pill cap-off" title="Bấm để cấu hình &amp; kết nối MCP Servers (Playwright, Filesystem...) trong Cài đặt">
+                🔌 MCP: 0 tools
               </button>
             </div>
           </div>
@@ -188,25 +192,29 @@
           <div class="agent-task-box">
             <div class="agent-task-head">
               <label for="agent-goal-input" class="agent-task-label">🎯 Giao việc cho PC Agent</label>
-              <span class="agent-task-hint">Nhấn <b>Enter</b> để chạy ngay · <b>Shift+Enter</b> xuống dòng · Có thể chat lập kế hoạch trước ở khung bên phải</span>
+              <span class="agent-task-hint">Nhấn <b>Enter</b> để chạy ngay · <b>Shift+Enter</b> xuống dòng · Có thể chat lập kế hoạch hoặc lưu thành Quy trình mẫu</span>
             </div>
             <div class="agent-task-input-row">
-              <textarea id="agent-goal-input" rows="2" placeholder="Mô tả cụ thể việc bạn muốn làm (vd: Mở Chrome vào trang giá vàng SJC hôm nay, đọc bảng giá rồi tóm tắt lại cho tôi; hoặc mở Notepad ghi danh sách 5 việc cần làm rồi lưu lên Desktop)..."></textarea>
+              <textarea id="agent-goal-input" rows="2" placeholder="Mô tả cụ thể việc bạn muốn làm (vd: Mở Chrome vào trang giá vàng SJC hôm nay, đọc bảng giá rồi tóm tắt lại cho tôi; hoặc chọn 1 Quy trình đã lưu bên dưới)..."></textarea>
               <div class="agent-task-actions">
                 <button id="btn-agent-start" class="btn btn-primary btn-agent-run">▶ Chạy PC Agent</button>
                 <button id="btn-agent-stop" class="btn btn-danger btn-emergency" disabled>🛑 Dừng (Esc)</button>
               </div>
             </div>
 
-            <!-- Grouped Task Suggestions -->
+            <!-- Grouped Task Suggestions + Saved Playbooks -->
             <div class="agent-presets-bar">
               <div class="preset-tabs" role="tablist" aria-label="Nhóm gợi ý tác vụ">
-                <button type="button" class="preset-tab active" data-preset-cat="windows">🪟 Ứng dụng Windows</button>
+                <button type="button" class="preset-tab active" data-preset-cat="playbooks">⭐ Quy trình đã lưu <span id="playbook-count-badge" class="mini-count">0</span></button>
+                <button type="button" class="preset-tab" data-preset-cat="windows">🪟 Ứng dụng Windows</button>
                 <button type="button" class="preset-tab" data-preset-cat="browser">🌐 Trình duyệt</button>
                 <button type="button" class="preset-tab" data-preset-cat="screen">👀 Quan sát màn hình</button>
                 <button type="button" class="preset-tab" data-preset-cat="shell">💻 Lệnh PowerShell</button>
               </div>
-              <div id="agent-preset-chips" class="agent-presets">
+              <div id="agent-playbooks-strip" class="agent-presets">
+                <span class="muted-hint" style="font-size:12px;">Chưa có quy trình nào. Sau khi dạy Agent làm xong 1 việc, bấm <b>💾 Lưu quy trình</b> để lần sau bấm 1 nút chạy lại!</span>
+              </div>
+              <div id="agent-preset-chips" class="agent-presets hidden">
                 <!-- Windows Apps -->
                 <button type="button" class="chip-btn" data-cat="windows" data-preset="Mở Notepad, gõ biên bản họp gồm 3 mục: Tiến độ, Vấn đề tồn đọng, Kế hoạch tuần tới rồi dừng lại để tôi xem">📝 Mở Notepad &amp; soạn biên bản</button>
                 <button type="button" class="chip-btn" data-cat="windows" data-preset="Mở máy tính Calculator trên Windows và tính 125 * 48 rồi báo kết quả">🧮 Mở Calculator tính toán</button>
@@ -243,6 +251,13 @@
                 <span>Màn hình:</span>
                 <select id="agent-monitor-select" class="select-compact"></select>
               </label>
+              <label title="Chọn riêng 1 cửa sổ ứng dụng để chụp nét hơn gấp 3 lần trên màn hình ultrawide">
+                <span>🎯 Cửa sổ:</span>
+                <select id="agent-window-select" class="select-compact">
+                  <option value="">🖥️ Toàn màn hình</option>
+                </select>
+                <button id="btn-refresh-windows" type="button" class="btn btn-ghost btn-sm" title="Làm mới danh sách cửa sổ đang mở">🔄</button>
+              </label>
               <label>
                 <span>Max bước:</span>
                 <input id="agent-max-steps" type="number" min="1" max="50" value="15" class="input-num-sm" />
@@ -251,13 +266,17 @@
                 <span>Trễ (ms):</span>
                 <input id="agent-delay-ms" type="number" min="200" max="10000" step="100" value="900" class="input-num-sm" />
               </label>
+              <label class="checkbox-inline" title="Tự động quét nút bấm Windows UI Automation và đánh số đỏ lên ảnh để AI click chính xác 100%">
+                <input id="agent-enable-uia" type="checkbox" checked />
+                <span>🎯 UIA đánh số</span>
+              </label>
               <label class="checkbox-inline" title="Bật nếu cho phép AI chạy lệnh PowerShell/CMD trên máy">
                 <input id="agent-allow-shell" type="checkbox" />
-                <span>⚠️ Cho phép Shell</span>
+                <span>⚠️ Shell</span>
               </label>
               <label class="checkbox-inline" title="Khi chọn chế độ Tự chạy liên tục, tự động thu nhỏ cửa sổ AI Local Studio để AI không chụp nhầm chính cửa sổ app, và tự mở lại khi xong">
                 <input id="agent-auto-minimize" type="checkbox" checked />
-                <span>🪟 Tự thu nhỏ khi tự chạy</span>
+                <span>🪟 Tự thu nhỏ</span>
               </label>
               <button id="btn-test-capture" class="btn btn-secondary btn-sm">📷 Chụp thử</button>
             </div>
@@ -268,7 +287,7 @@
           <!-- Left: Live Screen Canvas & Approval Card -->
           <div class="agent-stage">
             <div id="agent-status-banner" class="agent-status-banner status-idle">
-              <span id="agent-status-text">Sẵn sàng. Nhập yêu cầu ở khung "Giao việc cho PC Agent" hoặc chat lập kế hoạch ở cột bên phải.</span>
+              <span id="agent-status-text">Sẵn sàng. Nhập yêu cầu, chọn Quy trình đã lưu, hoặc chat lập kế hoạch ở cột bên phải.</span>
               <span id="agent-step-counter" class="badge">Bước 0/15</span>
             </div>
 
@@ -295,8 +314,8 @@
             <div class="screen-frame">
               <div id="screen-placeholder" class="screen-placeholder">
                 <div class="placeholder-icon">🖥️</div>
-                <p>Ảnh chụp màn hình và tọa độ chuột dự kiến của AI sẽ hiển thị tại đây.</p>
-                <p class="muted-hint">Mẹo: Bấm <b>📷 Chụp thử</b> để kiểm tra màn hình trước khi chạy Agent.</p>
+                <p>Ảnh chụp màn hình (kèm nhãn số đỏ UIA nếu bật) và tọa độ chuột dự kiến sẽ hiển thị tại đây.</p>
+                <p class="muted-hint">Mẹo: Chọn riêng <b>🎯 Cửa sổ</b> cần làm việc rồi bấm <b>📷 Chụp thử</b> để xem rõ nhãn UIA trước khi chạy.</p>
               </div>
               <div id="screen-canvas-wrap" class="screen-canvas-wrap hidden">
                 <img id="agent-screen-img" alt="Màn hình hiện tại" />
@@ -314,18 +333,21 @@
             <div class="timeline-header">
               <div>
                 <h3>💬 Chat &amp; Hướng dẫn Agent</h3>
-                <span id="agent-chat-mode-hint" class="chat-panel-sub">Bàn kế hoạch trước khi chạy · Hoặc nhắn chỉnh hướng giữa chừng</span>
+                <span id="agent-chat-mode-hint" class="chat-panel-sub">Bàn kế hoạch · Chỉnh hướng giữa chừng · Lưu thành Quy trình</span>
               </div>
-              <button id="btn-clear-agent-log" class="btn btn-ghost btn-sm" title="Xóa lịch sử chat và ngữ cảnh phiên làm việc hiện tại">🔄 Phiên mới</button>
+              <div class="timeline-header-actions">
+                <button id="btn-open-save-playbook" class="btn btn-secondary btn-sm" title="Lưu phiên hướng dẫn hiện tại thành Quy trình mẫu để lần sau bấm 1 nút chạy lại">💾 Lưu quy trình</button>
+                <button id="btn-clear-agent-log" class="btn btn-ghost btn-sm" title="Xóa lịch sử chat và ngữ cảnh phiên làm việc hiện tại">🔄 Phiên mới</button>
+              </div>
             </div>
             <div id="agent-log-list" class="agent-log-list">
               <div class="muted-hint empty-log">
-                Bạn có thể <b>chat bàn kế hoạch</b> với Agent ở ô bên dưới trước khi chạy, hoặc nhập thẳng công việc vào khung <b>🎯 Giao việc cho PC Agent</b>. Khi Agent đang chạy, bạn vẫn có thể nhắn vào đây để chỉnh hướng ngay lập tức.
+                Bạn có thể <b>chat bàn kế hoạch</b> với Agent ở ô bên dưới trước khi chạy, hoặc nhập thẳng công việc vào khung <b>🎯 Giao việc cho PC Agent</b>. Dạy xong 1 quy trình, bấm <b>💾 Lưu quy trình</b> để lần sau chạy lại chỉ bằng 1 click!
               </div>
             </div>
             <div class="agent-chat-composer">
               <div class="agent-chat-composer-tools">
-                <label class="checkbox-inline chat-screen-toggle" title="Chụp kèm ảnh màn hình hiện tại khi chat lập kế hoạch với Agent">
+                <label class="checkbox-inline chat-screen-toggle" title="Chụp kèm ảnh màn hình / cửa sổ đang chọn khi chat lập kế hoạch với Agent">
                   <input id="agent-chat-include-screen" type="checkbox" />
                   <span>📷 Kèm ảnh màn hình</span>
                 </label>
@@ -489,6 +511,35 @@
               </label>
             </div>
 
+            <!-- MCP Servers Card -->
+            <div id="settings-mcp-card" class="card">
+              <div class="card-head-row">
+                <h3>🔌 MCP Servers (Playwright, Filesystem, Windows-MCP...)</h3>
+                <span id="mcp-total-tools-badge" class="badge badge-cyan">0 tools đang kết nối</span>
+              </div>
+              <p class="muted-hint" style="margin-bottom:10px;">
+                Gắn công cụ chuẩn <b>Model Context Protocol (stdio)</b> để PC Agent điều khiển trình duyệt bằng DOM, đọc/sắp xếp file hoặc gọi công cụ chuyên sâu mà không cần mò tọa độ chuột.
+              </p>
+
+              <div class="mcp-presets-row">
+                <span class="muted-hint" style="font-size:12px;">Thêm nhanh:</span>
+                <button type="button" class="chip-btn mcp-preset-btn" data-mcp-name="playwright" data-mcp-cmd="npx" data-mcp-args="-y @playwright/mcp@latest">+ 🌐 Playwright MCP (Web)</button>
+                <button type="button" class="chip-btn mcp-preset-btn" data-mcp-name="filesystem" data-mcp-cmd="npx" data-mcp-args="-y @modelcontextprotocol/server-filesystem C:\Users">+ 📁 Filesystem MCP</button>
+                <button type="button" class="chip-btn mcp-preset-btn" data-mcp-name="windows-mcp" data-mcp-cmd="uvx" data-mcp-args="windows-mcp">+ 🪟 Windows MCP</button>
+              </div>
+
+              <div class="mcp-add-grid">
+                <input id="mcp-input-name" type="text" placeholder="Tên (vd: playwright)" />
+                <input id="mcp-input-cmd" type="text" placeholder="Lệnh (vd: npx, uvx, node)" />
+                <input id="mcp-input-args" type="text" placeholder="Tham số (vd: -y @playwright/mcp@latest)" />
+                <button id="btn-add-mcp-server" type="button" class="btn btn-primary btn-sm">+ Thêm MCP</button>
+              </div>
+
+              <div id="mcp-servers-list" class="mcp-servers-list">
+                <div class="muted-hint">Chưa có MCP server nào. Bấm nút Thêm nhanh phía trên để bắt đầu.</div>
+              </div>
+            </div>
+
             <!-- Whisper (hearing) Card -->
             <div class="card">
               <div class="card-head-row">
@@ -530,7 +581,7 @@
               <div class="card-head-row">
                 <h3>🚀 Tự động cập nhật ứng dụng</h3>
                 <div class="update-version-badges">
-                  <span id="app-version-badge" class="badge badge-cyan">v0.4.2</span>
+                  <span id="app-version-badge" class="badge badge-cyan">v0.4.3</span>
                   <span id="app-install-mode-badge" class="badge">Windows</span>
                 </div>
               </div>
@@ -571,6 +622,50 @@
         </div>
       </section>
     </main>
+    </div>
+  </div>
+
+  <!-- Save / Edit Playbook Modal -->
+  <div id="playbook-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="playbook-modal-title">💾 Lưu thành Quy trình mẫu (Playbook)</h3>
+        <button id="btn-close-playbook-modal" type="button" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <input type="hidden" id="pb-id" />
+      <label class="field">
+        <span>Tên quy trình (ngắn gọn, dễ nhớ)</span>
+        <input id="pb-name" type="text" placeholder="Ví dụ: Xuất báo cáo cuối ngày, Lọc PDF hóa đơn..." />
+      </label>
+      <label class="field">
+        <span>Mục tiêu công việc</span>
+        <textarea id="pb-goal" rows="2" placeholder="Mô tả việc Agent cần hoàn thành..."></textarea>
+      </label>
+      <label class="field">
+        <span>Kịch bản / Các bước đã dạy cho Agent (lần sau Agent sẽ bám sát hướng dẫn này)</span>
+        <textarea id="pb-instructions" rows="6" placeholder="Các bước thành công và hướng dẫn chỉnh sửa sẽ tự động điền vào đây..."></textarea>
+      </label>
+      <div class="pb-opts-row">
+        <label class="field">
+          <span>Chế độ chạy mặc định</span>
+          <select id="pb-mode">
+            <option value="confirm">🛡️ Hỏi từng bước (An toàn)</option>
+            <option value="auto">⚡ Tự chạy liên tục</option>
+          </select>
+        </label>
+        <label class="checkbox-inline">
+          <input id="pb-allow-shell" type="checkbox" />
+          <span>⚠️ Bật PowerShell</span>
+        </label>
+        <label class="checkbox-inline">
+          <input id="pb-auto-minimize" type="checkbox" checked />
+          <span>🪟 Tự thu nhỏ khi tự chạy</span>
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-cancel-playbook" type="button" class="btn btn-ghost">Hủy</button>
+        <button id="btn-save-playbook" type="button" class="btn btn-primary">💾 Lưu quy trình</button>
+      </div>
     </div>
   </div>
 

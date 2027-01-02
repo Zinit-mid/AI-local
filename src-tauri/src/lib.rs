@@ -3,17 +3,23 @@ pub mod db;
 pub mod docs;
 pub mod gpu;
 pub mod llm;
+pub mod mcp;
 pub mod pc_agent;
 pub mod updater;
 
-use db::{AppSettings, Assistant, AttachedDoc, ChatMessage, Conversation, Database, Folder};
+use db::{
+    AgentPlaybook, AppSettings, Assistant, AttachedDoc, ChatMessage, Conversation, Database,
+    Folder, McpServerConfig,
+};
 use docs::{build_document_context, parse_document_file};
 use gpu::{get_vram_stats, unload_all_ollama_models, GpuVramStats};
 use llm::{check_ollama_status, stream_chat_completion, LlmInputMessage, OllamaStatus};
+use mcp::{McpManager, McpServerStatus, McpToolInfo};
 use pc_agent::{
-    capture_monitor, chat_with_pc_agent, describe_action, execute_planned_action,
-    list_monitors as get_monitors, norm_to_percent, norm_to_screen, request_next_agent_action,
-    AgentRuntime, AgentStepEvent, AgentUserDecision, CapturedScreen, MonitorInfo,
+    build_playbook_draft_from_history, capture_target, chat_with_pc_agent, describe_action,
+    execute_planned_action, list_monitors as get_monitors, list_windows as get_windows,
+    norm_to_percent, norm_to_screen, request_next_agent_action, AgentRuntime, AgentStepEvent,
+    AgentUserDecision, CapturedScreen, MonitorInfo, WindowInfo,
 };
 use updater::{
     check_for_updates, detect_current_install_mode, download_and_verify_update,
@@ -21,6 +27,7 @@ use updater::{
 };
 
 use serde::Serialize;
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -38,6 +45,7 @@ pub struct AppState {
     pub db: Arc<Database>,
     pub chat_cancel: Arc<AtomicBool>,
     pub agent: Arc<AgentRuntime>,
+    pub mcp: Arc<McpManager>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -377,15 +385,114 @@ fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
 }
 
 #[tauri::command]
+fn list_windows() -> Result<Vec<WindowInfo>, String> {
+    get_windows()
+}
+
+#[tauri::command]
 async fn capture_screen_preview(
     state: State<'_, AppState>,
     monitor_index: usize,
+    window_id: Option<u32>,
+    enable_uia: Option<bool>,
 ) -> Result<CapturedScreen, String> {
     let settings = state.db.get_settings()?;
     let max_w = settings.agent_max_image_width;
-    tokio::task::spawn_blocking(move || capture_monitor(monitor_index, max_w))
+    let uia = enable_uia.unwrap_or(false);
+    tokio::task::spawn_blocking(move || capture_target(monitor_index, window_id, max_w, uia))
         .await
         .map_err(|e| format!("Lỗi luồng chụp màn hình: {e}"))?
+}
+
+// ---------------- Playbooks (Saved Workflows) ----------------
+
+#[tauri::command]
+fn list_agent_playbooks(state: State<'_, AppState>) -> Result<Vec<AgentPlaybook>, String> {
+    state.db.list_agent_playbooks()
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn save_agent_playbook(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    name: String,
+    goal: String,
+    instructions: String,
+    allow_shell: bool,
+    mode: String,
+    auto_minimize: bool,
+) -> Result<AgentPlaybook, String> {
+    state.db.save_agent_playbook(
+        id,
+        &name,
+        &goal,
+        &instructions,
+        allow_shell,
+        &mode,
+        auto_minimize,
+    )
+}
+
+#[tauri::command]
+fn delete_agent_playbook(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_agent_playbook(&id)
+}
+
+#[tauri::command]
+async fn get_agent_playbook_draft(state: State<'_, AppState>) -> Result<String, String> {
+    let hist = state.agent.snapshot_session_history().await;
+    Ok(build_playbook_draft_from_history(&hist))
+}
+
+// ---------------- MCP Client Servers ----------------
+
+#[tauri::command]
+async fn list_mcp_servers(state: State<'_, AppState>) -> Result<Vec<McpServerStatus>, String> {
+    let configs = state.db.list_mcp_servers()?;
+    Ok(state.mcp.statuses(&configs).await)
+}
+
+#[tauri::command]
+async fn save_mcp_server(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    name: String,
+    command: String,
+    args: Vec<String>,
+    enabled: bool,
+) -> Result<McpServerConfig, String> {
+    state.db.save_mcp_server(id, &name, &command, &args, enabled)
+}
+
+#[tauri::command]
+async fn delete_mcp_server(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.mcp.disconnect_server(&id).await;
+    state.db.delete_mcp_server(&id)
+}
+
+#[tauri::command]
+async fn connect_mcp_server(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<McpToolInfo>, String> {
+    let configs = state.db.list_mcp_servers()?;
+    let cfg = configs
+        .into_iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| "Không tìm thấy cấu hình MCP server.".to_string())?;
+    state.mcp.connect_server(&cfg).await
+}
+
+#[tauri::command]
+async fn disconnect_mcp_server(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.mcp.disconnect_server(&id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_mcp_tools(state: State<'_, AppState>) -> Result<Vec<McpToolInfo>, String> {
+    Ok(state.mcp.list_all_tools().await)
 }
 
 #[tauri::command]
@@ -419,11 +526,13 @@ async fn guide_pc_agent(state: State<'_, AppState>, message: String) -> Result<S
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn chat_pc_agent(
     state: State<'_, AppState>,
     message: String,
     model: Option<String>,
     monitor_index: usize,
+    window_id: Option<u32>,
     include_screen: Option<bool>,
     allow_shell: Option<bool>,
 ) -> Result<String, String> {
@@ -440,9 +549,11 @@ async fn chat_pc_agent(
     let max_img_w = settings.agent_max_image_width;
 
     let screen = if include_screen.unwrap_or(false) {
-        let cap = tokio::task::spawn_blocking(move || capture_monitor(monitor_index, max_img_w))
-            .await
-            .map_err(|e| format!("Lỗi tác vụ chụp màn hình: {e}"))??;
+        let cap = tokio::task::spawn_blocking(move || {
+            capture_target(monitor_index, window_id, max_img_w, false)
+        })
+        .await
+        .map_err(|e| format!("Lỗi tác vụ chụp màn hình: {e}"))??;
         Some(cap)
     } else {
         None
@@ -490,6 +601,7 @@ async fn stop_pc_agent(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_pc_agent(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -497,11 +609,14 @@ async fn start_pc_agent(
     mode: String, // "confirm" | "auto"
     model: Option<String>,
     monitor_index: usize,
+    window_id: Option<u32>,
+    enable_uia: Option<bool>,
     allow_shell: Option<bool>,
     max_steps: Option<u32>,
     step_delay_ms: Option<u64>,
     auto_minimize: Option<bool>,
     keep_history: Option<bool>,
+    playbook_instructions: Option<String>,
 ) -> Result<(), String> {
     let goal = goal.trim().to_string();
     if goal.is_empty() {
@@ -528,6 +643,7 @@ async fn start_pc_agent(
         .unwrap_or(settings.agent_step_delay_ms)
         .clamp(200, 10_000);
     let effective_allow_shell = allow_shell.unwrap_or(settings.agent_allow_shell);
+    let effective_enable_uia = enable_uia.unwrap_or(true);
     let is_confirm_mode = mode != "auto";
     let should_auto_minimize = !is_confirm_mode && auto_minimize.unwrap_or(false);
     let should_keep_history = keep_history.unwrap_or(true);
@@ -536,6 +652,7 @@ async fn start_pc_agent(
     let max_img_w = settings.agent_max_image_width;
 
     let agent = Arc::clone(&state.agent);
+    let mcp = Arc::clone(&state.mcp);
 
     tokio::spawn(async move {
         let mut history: Vec<String> = if should_keep_history {
@@ -595,12 +712,14 @@ async fn start_pc_agent(
                 );
             }
 
-            emit_status("capturing", step, format!("Bước {step}: Đang chụp màn hình..."));
+            emit_status("capturing", step, format!("Bước {step}: Đang chụp màn hình & quét UIA..."));
 
-            let cap_res = tokio::task::spawn_blocking(move || capture_monitor(monitor_index, max_img_w))
-                .await
-                .map_err(|e| format!("Lỗi tác vụ chụp màn hình: {e}"))
-                .and_then(|r| r);
+            let cap_res = tokio::task::spawn_blocking(move || {
+                capture_target(monitor_index, window_id, max_img_w, effective_enable_uia)
+            })
+            .await
+            .map_err(|e| format!("Lỗi tác vụ chụp màn hình: {e}"))
+            .and_then(|r| r);
 
             let screen = match cap_res {
                 Ok(s) => s,
@@ -637,6 +756,7 @@ async fn start_pc_agent(
                 format!("Bước {step}: {effective_model} đang quan sát màn hình..."),
             );
 
+            let mcp_tools = mcp.list_all_tools().await;
             let plan_res = request_next_agent_action(
                 &base_url,
                 &effective_model,
@@ -647,6 +767,8 @@ async fn start_pc_agent(
                 &history,
                 &screen,
                 effective_allow_shell,
+                &mcp_tools,
+                playbook_instructions.as_deref(),
             )
             .await;
 
@@ -679,14 +801,40 @@ async fn start_pc_agent(
                 break;
             }
 
-            let screen_x = planned
-                .x
-                .map(|v| norm_to_screen(v, screen.origin_x, screen.orig_width));
-            let screen_y = planned
-                .y
-                .map(|v| norm_to_screen(v, screen.origin_y, screen.orig_height));
-            let x_pct = planned.x.map(norm_to_percent);
-            let y_pct = planned.y.map(norm_to_percent);
+            let (screen_x, screen_y, x_pct, y_pct) = if planned.action == "click_element" {
+                if let Some(el) = planned
+                    .element_id
+                    .and_then(|eid| screen.ui_elements.iter().find(|e| e.id == eid))
+                {
+                    let xp = (((el.center_x - screen.origin_x) as f64)
+                        / (screen.orig_width.max(1) as f64)
+                        * 100.0)
+                        .clamp(0.0, 100.0);
+                    let yp = (((el.center_y - screen.origin_y) as f64)
+                        / (screen.orig_height.max(1) as f64)
+                        * 100.0)
+                        .clamp(0.0, 100.0);
+                    (
+                        Some(el.center_x),
+                        Some(el.center_y),
+                        Some((xp * 100.0).round() / 100.0),
+                        Some((yp * 100.0).round() / 100.0),
+                    )
+                } else {
+                    (None, None, None, None)
+                }
+            } else {
+                (
+                    planned
+                        .x
+                        .map(|v| norm_to_screen(v, screen.origin_x, screen.orig_width)),
+                    planned
+                        .y
+                        .map(|v| norm_to_screen(v, screen.origin_y, screen.orig_height)),
+                    planned.x.map(norm_to_percent),
+                    planned.y.map(norm_to_percent),
+                )
+            };
             let action_label = describe_action(&planned);
 
             // Terminal actions
@@ -823,14 +971,28 @@ async fn start_pc_agent(
 
             emit_status("executing", step, format!("Bước {step}: Đang thực thi — {action_label}"));
 
-            let planned_exec = planned.clone();
-            let screen_exec = screen.clone();
-            let exec_res = tokio::task::spawn_blocking(move || {
-                execute_planned_action(&planned_exec, &screen_exec, effective_allow_shell)
-            })
-            .await
-            .map_err(|e| format!("Lỗi luồng thực thi: {e}"))
-            .and_then(|r| r);
+            let exec_res = if planned.action == "mcp_tool" {
+                let tool_name = planned.tool.as_deref().unwrap_or("").trim().to_string();
+                if tool_name.is_empty() {
+                    Err("Thiếu tên tool cho hành động mcp_tool.".to_string())
+                } else {
+                    let args = planned
+                        .arguments
+                        .clone()
+                        .unwrap_or_else(|| Value::Object(Default::default()));
+                    mcp.call_tool(planned.server.as_deref(), &tool_name, args)
+                        .await
+                }
+            } else {
+                let planned_exec = planned.clone();
+                let screen_exec = screen.clone();
+                tokio::task::spawn_blocking(move || {
+                    execute_planned_action(&planned_exec, &screen_exec, effective_allow_shell)
+                })
+                .await
+                .map_err(|e| format!("Lỗi luồng thực thi: {e}"))
+                .and_then(|r| r)
+            };
 
             match exec_res {
                 Ok(detail) => {
@@ -1111,6 +1273,7 @@ pub fn run() {
                 db: Arc::new(db),
                 chat_cancel: Arc::new(AtomicBool::new(false)),
                 agent: Arc::new(AgentRuntime::default()),
+                mcp: Arc::new(McpManager::default()),
             });
             Ok(())
         })
@@ -1136,7 +1299,18 @@ pub fn run() {
             list_conversation_docs,
             delete_conversation_doc,
             list_monitors,
+            list_windows,
             capture_screen_preview,
+            list_agent_playbooks,
+            save_agent_playbook,
+            delete_agent_playbook,
+            get_agent_playbook_draft,
+            list_mcp_servers,
+            save_mcp_server,
+            delete_mcp_server,
+            connect_mcp_server,
+            disconnect_mcp_server,
+            list_mcp_tools,
             start_pc_agent,
             approve_agent_step,
             guide_pc_agent,
